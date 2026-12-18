@@ -845,3 +845,83 @@ test "format reports progress and fat_sync succeeds" {
 
     try std.testing.expectEqual(@as(i32, 0), fat.fat_sync(.Master, fs.bpb));
 }
+
+test "format rejects an unknown FAT type" {
+    var fs = try setup(std.testing.allocator, .fat12);
+    defer fs.deinit();
+    var bpb = fs.bpb;
+    bpb.fat_type = .None;
+    try std.testing.expect(!fat.format(.Master, bpb, null));
+}
+
+fn testAppendEdges(kind: Kind) !void {
+    const allocator = std.testing.allocator;
+    var fs = try setup(allocator, kind);
+    defer fs.deinit();
+
+    const cs = clusterBytes(fs.bpb);
+
+    // Appending at an exact cluster boundary starts a new cluster.
+    const head = try allocator.alloc(u8, cs);
+    defer allocator.free(head);
+    fillPattern(head);
+    try std.testing.expect(fat.write_file(.Master, fs.bpb, 0, "BOUND.BIN", head));
+    try std.testing.expect(fat.append_to_file(.Master, fs.bpb, 0, "BOUND.BIN", "tail"));
+    const bound = try readAll(allocator, fs.bpb, "BOUND.BIN");
+    defer allocator.free(bound);
+    try std.testing.expectEqual(@as(usize, cs + 4), bound.len);
+    try std.testing.expectEqualSlices(u8, head, bound[0..cs]);
+    try std.testing.expectEqualStrings("tail", bound[cs..]);
+
+    // Appending to an empty file allocates its first cluster.
+    try std.testing.expect(fat.write_file(.Master, fs.bpb, 0, "EMPTY.BIN", ""));
+    try std.testing.expect(fat.append_to_file(.Master, fs.bpb, 0, "EMPTY.BIN", "x"));
+    try expectFileText(allocator, fs.bpb, "EMPTY.BIN", "x");
+
+    // Appending into a missing directory fails through write_file.
+    try std.testing.expect(!fat.append_to_file(.Master, fs.bpb, 0, "NO_DIR/X.TXT", "x"));
+}
+
+test "append handles cluster boundaries, empty files and missing directories" {
+    for (all_kinds) |kind| try testAppendEdges(kind);
+}
+
+fn testDotEntries(kind: Kind) !void {
+    var fs = try setup(std.testing.allocator, kind);
+    defer fs.deinit();
+
+    const dot = fat.find_entry_literal(.Master, fs.bpb, 0, ".").?;
+    try std.testing.expect((dot.attr & 0x10) != 0);
+    const dotdot = fat.find_entry_literal(.Master, fs.bpb, 0, "..").?;
+    try std.testing.expect((dotdot.attr & 0x10) != 0);
+
+    try std.testing.expect(fat.create_directory(.Master, fs.bpb, 0, "SUB"));
+    const sub = entryCluster(fat.find_entry(.Master, fs.bpb, 0, "SUB").?);
+    const sub_dot = fat.find_entry_literal(.Master, fs.bpb, sub, ".").?;
+    try std.testing.expectEqual(sub, entryCluster(sub_dot));
+    const sub_up = fat.find_entry_literal(.Master, fs.bpb, sub, "..").?;
+    try std.testing.expect((sub_up.attr & 0x10) != 0);
+}
+
+test "dot entries resolve in the root and in subdirectories" {
+    for (all_kinds) |kind| try testDotEntries(kind);
+}
+
+fn testRenameDirectoryAcrossParents(kind: Kind) !void {
+    var fs = try setup(std.testing.allocator, kind);
+    defer fs.deinit();
+
+    try std.testing.expect(fat.create_directory(.Master, fs.bpb, 0, "A"));
+    try std.testing.expect(fat.create_directory(.Master, fs.bpb, 0, "B"));
+    try std.testing.expect(fat.create_directory(.Master, fs.bpb, 0, "A/SUB"));
+    try std.testing.expect(fat.write_file(.Master, fs.bpb, 0, "A/SUB/F.TXT", "inner"));
+
+    try std.testing.expect(fat.rename_file(.Master, fs.bpb, 0, "A/SUB", "B/SUB"));
+    try std.testing.expect(fat.find_entry(.Master, fs.bpb, 0, "A/SUB") == null);
+    try std.testing.expect(fat.find_entry(.Master, fs.bpb, 0, "B/SUB/F.TXT") != null);
+    try expectFileText(std.testing.allocator, fs.bpb, "B/SUB/F.TXT", "inner");
+}
+
+test "moving a directory to another parent rewrites its .. entry" {
+    for (all_kinds) |kind| try testRenameDirectoryAcrossParents(kind);
+}

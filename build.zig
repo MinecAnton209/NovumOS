@@ -500,6 +500,34 @@ pub fn build(b: *std.Build) void {
     fat_test_step.dependOn(&run_fat_tests.step);
     test_step.dependOn(&run_fat_tests.step);
 
+    // Tests declared inside the FAT driver files (dir, file, bpb, cache) run
+    // when each file itself is the test root: Zig only collects tests from
+    // the root file of a module.
+    const fat_internal_step = b.step("test-fat-internal", "Run tests declared inside the FAT driver files");
+    const fat_internal_roots = [_][]const u8{
+        "zig/drivers/fat/dir.zig",
+        "zig/drivers/fat/file.zig",
+        "zig/drivers/fat/bpb.zig",
+        "zig/drivers/fat/cache.zig",
+    };
+    for (fat_internal_roots) |root_path| {
+        const mod = b.createModule(.{
+            .root_source_file = b.path(root_path),
+            .target = b.graph.host,
+            .optimize = .Debug,
+            .imports = &.{
+                .{ .name = "../ata.zig", .module = fat_ata_stub },
+                .{ .name = "../../commands/common.zig", .module = fat_common_stub },
+                .{ .name = "../../config.zig", .module = fat_config_stub },
+                .{ .name = "../time/time.zig", .module = fat_time_stub },
+                .{ .name = "../vga.zig", .module = fat_vga_stub },
+            },
+        });
+        const tests = b.addTest(.{ .root_module = mod });
+        fat_internal_step.dependOn(&b.addRunArtifact(tests).step);
+    }
+    test_step.dependOn(fat_internal_step);
+
     // profiler_table.zig tests: fixed-capacity sample histogram
     const profiler_table_test_mod = b.createModule(.{
         .root_source_file = b.path("zig/tests/test_profiler_table.zig"),

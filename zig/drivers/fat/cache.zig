@@ -86,3 +86,24 @@ test "FAT sector cache serves hits until invalidated" {
     const fresh = fat_read_cached_sector(.Master, 0);
     try t.expectEqual(@as(u8, 0x33), fresh[0]);
 }
+
+test "FAT sector cache evicts the oldest slot when full" {
+    const t = std.testing;
+    var image: [FatCacheSize + 1][512]u8 = undefined;
+    @memset(std.mem.sliceAsBytes(&image), 0);
+    for (&image, 0..) |*sector, i| sector[0] = @intCast(i);
+    ata.test_image = std.mem.sliceAsBytes(&image);
+    ata.partition_lba = 0;
+    invalidate_fat_cache();
+    defer {
+        ata.test_image = &.{};
+        invalidate_fat_cache();
+    }
+
+    for (0..FatCacheSize + 1) |s| _ = fat_read_cached_sector(.Master, @intCast(s));
+
+    // The last read overwrote slot 0, so sector 0 is re-read from the image.
+    image[0][0] = 0xAA;
+    const first = fat_read_cached_sector(.Master, 0);
+    try t.expectEqual(@as(u8, 0xAA), first[0]);
+}

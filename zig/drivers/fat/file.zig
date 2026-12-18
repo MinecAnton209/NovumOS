@@ -568,7 +568,14 @@ fn append_to_file_literal(drive: ata.Drive, bpb: BPB, dir_cluster: u32, name: []
         else => @as(u32, 0xFFFF),
     };
 
-    if (old_size > 0 and offset_in_cluster == 0) {
+    if (start_cluster < 2) {
+        // Empty file: allocate its first cluster and point the entry at it.
+        const new_cluster = find_free_cluster(drive, bpb) orelse return false;
+        set_fat_entry(drive, bpb, new_cluster, eof_val);
+        if (!update_entry_cluster_literal(drive, bpb, dir_cluster, name, new_cluster)) return false;
+        current_cluster = new_cluster;
+        offset_in_cluster = 0;
+    } else if (old_size > 0 and offset_in_cluster == 0) {
         const next = find_free_cluster(drive, bpb) orelse return false;
         set_fat_entry(drive, bpb, current_cluster, next);
         set_fat_entry(drive, bpb, next, eof_val);

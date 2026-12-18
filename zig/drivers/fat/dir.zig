@@ -1593,7 +1593,7 @@ test "generate_short_alias builds an 8.3 tilde alias" {
     try t.expectEqualStrings("LONGDO~1TXT", &alias);
 
     generate_short_alias("abc", &alias);
-    try t.expectEqualStrings("ABC~1   ", &alias);
+    try t.expectEqualStrings("ABC~1      ", &alias);
 }
 
 test "short name and LFN checksums agree" {
