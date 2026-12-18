@@ -1,3 +1,4 @@
+const std = @import("std");
 const ata = @import("../ata.zig");
 
 pub const cache = @import("cache.zig");
@@ -72,16 +73,20 @@ pub const fat_puts = file.fat_puts;
 pub const fat_putc = file.fat_putc;
 
 pub fn format(drive: ata.Drive, bpb: BPB, progress_cb: ?*const fn (u32, u32) void) bool {
+    // Every FAT sector is rewritten below, so cached copies are stale.
+    cache.invalidate_fat_cache();
     var buffer: [512]u8 = @splat(0);
 
-    const root_dir_sectors = bpb.root_dir_sectors;
-    const total_fat_sectors = bpb.num_fats * bpb.sectors_per_fat;
+    const spf: u32 = if (bpb.sectors_per_fat == 0) bpb.sectors_per_fat32 else bpb.sectors_per_fat;
+    // FAT32 keeps its root directory in a cluster, FAT12/16 in a fixed area.
+    const root_dir_sectors: u32 = if (bpb.fat_type == .FAT32) bpb.sectors_per_cluster else bpb.root_dir_sectors;
+    const total_fat_sectors: u32 = @as(u32, bpb.num_fats) * spf;
 
     const total_ops = total_fat_sectors + root_dir_sectors;
     var current_op: u32 = 0;
 
-    var sector = bpb.first_fat_sector;
-    var end_sector = bpb.first_fat_sector + total_fat_sectors;
+    var sector: u32 = bpb.first_fat_sector;
+    var end_sector: u32 = bpb.first_fat_sector + total_fat_sectors;
 
     while (sector < end_sector) : (sector += 1) {
         ata.write_sector(drive, @intCast(sector), &buffer);
@@ -89,8 +94,12 @@ pub fn format(drive: ata.Drive, bpb: BPB, progress_cb: ?*const fn (u32, u32) voi
         if (progress_cb) |cb| cb(current_op, total_ops);
     }
 
-    sector = bpb.first_root_dir_sector;
-    end_sector = bpb.first_root_dir_sector + root_dir_sectors;
+    if (bpb.fat_type == .FAT32) {
+        sector = bpb.first_data_sector + (bpb.root_cluster - 2) * bpb.sectors_per_cluster;
+    } else {
+        sector = bpb.first_root_dir_sector;
+    }
+    end_sector = sector + root_dir_sectors;
     while (sector < end_sector) : (sector += 1) {
         ata.write_sector(drive, @intCast(sector), &buffer);
         current_op += 1;
@@ -98,20 +107,46 @@ pub fn format(drive: ata.Drive, bpb: BPB, progress_cb: ?*const fn (u32, u32) voi
     }
 
     ata.read_sector(drive, @intCast(bpb.first_fat_sector), &buffer);
-    if (bpb.fat_type == .FAT12) {
-        buffer[0] = 0xF8;
-        buffer[1] = 0xFF;
-        buffer[2] = 0xFF;
-    } else {
-        buffer[0] = 0xF8;
-        buffer[1] = 0xFF;
-        buffer[2] = 0xFF;
-        buffer[3] = 0xFF;
+    switch (bpb.fat_type) {
+        .None => return false,
+        .FAT12 => {
+            buffer[0] = 0xF8;
+            buffer[1] = 0xFF;
+            buffer[2] = 0xFF;
+        },
+        .FAT16 => {
+            buffer[0] = 0xF8;
+            buffer[1] = 0xFF;
+            buffer[2] = 0xFF;
+            buffer[3] = 0xFF;
+        },
+        .FAT32 => {
+            std.mem.writeInt(u32, buffer[0..4], 0x0FFFFFF8, .little);
+            std.mem.writeInt(u32, buffer[4..8], 0x0FFFFFFF, .little);
+        },
     }
     ata.write_sector(drive, @intCast(bpb.first_fat_sector), &buffer);
 
     if (bpb.num_fats > 1) {
-        ata.write_sector(drive, @intCast(bpb.first_fat_sector + bpb.sectors_per_fat), &buffer);
+        ata.write_sector(drive, @intCast(bpb.first_fat_sector + spf), &buffer);
+    }
+
+    // The root directory cluster needs an end-of-chain entry. It may live in
+    // any FAT sector, so go through the regular entry writer.
+    if (bpb.fat_type == .FAT32) {
+        dir.set_fat_entry(drive, bpb, bpb.root_cluster, 0x0FFFFFFF);
+    }
+
+    // FAT32 sector 1 holds the FSInfo block; reset it so stale free counts
+    // from a previous filesystem are not trusted.
+    if (bpb.fat_type == .FAT32 and bpb.reserved_sectors >= 2) {
+        var fsinfo: [512]u8 = @splat(0);
+        std.mem.writeInt(u32, fsinfo[0..4], 0x41615252, .little);
+        std.mem.writeInt(u32, fsinfo[484..488], 0x61417272, .little);
+        std.mem.writeInt(u32, fsinfo[488..492], 0xFFFFFFFF, .little);
+        std.mem.writeInt(u32, fsinfo[492..496], 0xFFFFFFFF, .little);
+        std.mem.writeInt(u32, fsinfo[508..512], 0xAA550000, .little);
+        ata.write_sector(drive, 1, &fsinfo);
     }
 
     return true;

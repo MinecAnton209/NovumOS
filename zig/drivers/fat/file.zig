@@ -1,3 +1,4 @@
+const std = @import("std");
 const common = @import("../../commands/common.zig");
 const config = @import("../../config.zig");
 const ata = @import("../ata.zig");
@@ -769,4 +770,66 @@ fn update_entry_size_literal(drive: ata.Drive, bpb: BPB, dir_cluster: u32, name:
 
     ata.write_sector(drive, loc.sector, &buffer);
     return true;
+}
+
+fn testBpb(spc: u8, first_data: u32) BPB {
+    return .{
+        .oem_name = @splat(' '),
+        .bytes_per_sector = 512,
+        .sectors_per_cluster = spc,
+        .reserved_sectors = 1,
+        .num_fats = 2,
+        .root_entries = 224,
+        .total_sectors_16 = 2880,
+        .media_descriptor = 0xF8,
+        .sectors_per_fat = 9,
+        .sectors_per_track = 18,
+        .num_heads = 2,
+        .hidden_sectors = 0,
+        .total_sectors_32 = 0,
+        .first_fat_sector = 1,
+        .first_root_dir_sector = 19,
+        .first_data_sector = first_data,
+        .root_dir_sectors = 14,
+        .fat_type = .FAT12,
+        .sectors_per_fat32 = 0,
+        .root_cluster = 2,
+    };
+}
+
+test "sector_window maps a handle offset to its data sector" {
+    const t = std.testing;
+    var h: FileHandle = .{
+        .drive = .Master,
+        .bpb = testBpb(2, 100),
+        .dir_cluster = 0,
+        .name = "F.BIN",
+        .start_cluster = 2,
+        .cluster = 2,
+        .offset = 0,
+        .size = 4096,
+    };
+
+    var w = sector_window(&h);
+    try t.expectEqual(@as(u32, 100), w.lba);
+    try t.expectEqual(@as(u32, 0), w.off);
+    try t.expectEqual(@as(u32, 512), w.capacity);
+
+    h.offset = 511;
+    w = sector_window(&h);
+    try t.expectEqual(@as(u32, 100), w.lba);
+    try t.expectEqual(@as(u32, 511), w.off);
+    try t.expectEqual(@as(u32, 1), w.capacity);
+
+    h.offset = 512;
+    w = sector_window(&h);
+    try t.expectEqual(@as(u32, 101), w.lba);
+    try t.expectEqual(@as(u32, 0), w.off);
+
+    // Second cluster of a two-sector cluster starts at sector 102.
+    h.cluster = 3;
+    h.offset = 1024;
+    w = sector_window(&h);
+    try t.expectEqual(@as(u32, 102), w.lba);
+    try t.expectEqual(@as(u32, 0), w.off);
 }

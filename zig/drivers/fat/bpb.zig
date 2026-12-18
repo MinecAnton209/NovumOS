@@ -1,3 +1,4 @@
+const std = @import("std");
 const common = @import("../../commands/common.zig");
 const config = @import("../../config.zig");
 const ata = @import("../ata.zig");
@@ -214,4 +215,20 @@ pub fn extract_lfn_part(buf: []const u8, start: usize, count: usize, out: []u8, 
         }
         out[out_offset + j] = if (char_high == 0) char_low else '?';
     }
+}
+
+test "extract_lfn_part copies UTF-16 low bytes and stops at NUL" {
+    const t = std.testing;
+    // "Hi", a NUL terminator, then a non-ASCII code unit (U+0441).
+    const buf = [_]u8{ 'H', 0, 'i', 0, 0, 0, 'X', 0, 0x41, 0x04 };
+    var out: [8]u8 = @splat(0xEE);
+
+    extract_lfn_part(&buf, 0, 5, &out, 0);
+    try t.expectEqual(@as(u8, 'H'), out[0]);
+    try t.expectEqual(@as(u8, 'i'), out[1]);
+    try t.expectEqual(@as(u8, 0), out[2]);
+    try t.expectEqual(@as(u8, 0xEE), out[3]);
+
+    extract_lfn_part(&buf, 8, 1, &out, 4);
+    try t.expectEqual(@as(u8, '?'), out[4]);
 }

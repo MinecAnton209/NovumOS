@@ -1,3 +1,4 @@
+const std = @import("std");
 const common = @import("../../commands/common.zig");
 const config = @import("../../config.zig");
 const ata = @import("../ata.zig");
@@ -159,7 +160,9 @@ fn write_fat_sector(drive: ata.Drive, bpb: BPB, sector: u32, buf: [*]const u8) v
     const spf = if (bpb.sectors_per_fat == 0) bpb.sectors_per_fat32 else bpb.sectors_per_fat;
     var copy: u32 = 0;
     while (copy < bpb.num_fats) : (copy += 1) {
-        ata.write_sector(drive, sector + copy * spf, buf);
+        const lba = sector + copy * spf;
+        ata.write_sector(drive, lba, buf);
+        cache.fat_cache_store(drive, lba, buf[0..512]);
     }
 }
 
@@ -1239,7 +1242,7 @@ pub fn add_directory_entry(drive: ata.Drive, bpb: BPB, dir_cluster: u32, name: [
         common.printZ("DBG add_dir: dir_cluster=");
         common.printNum(@intCast(dir_cluster));
         common.printZ(" ft=");
-        common.printNum(@intCast(@intFromEnum(bpb.fat_type)));
+        common.printNum(@intCast(@backingInt(bpb.fat_type)));
         common.printZ(" rfs=");
         common.printNum(@intCast(bpb.first_root_dir_sector));
         common.printZ(" fds=");
@@ -1520,4 +1523,111 @@ pub fn rename_file(drive: ata.Drive, bpb: BPB, dir_cluster: u32, old_path: []con
     }
 
     return true;
+}
+
+test "fat_parse_name splits base and extension at the last dot" {
+    const t = std.testing;
+    const cases = [_]struct { in: []const u8, name: []const u8, ext: []const u8 }{
+        .{ .in = "README.TXT", .name = "README", .ext = "TXT" },
+        .{ .in = "NOEXT", .name = "NOEXT", .ext = "" },
+        .{ .in = "A.B.C", .name = "A.B", .ext = "C" },
+        .{ .in = ".gitignore", .name = ".gitignore", .ext = "" },
+        .{ .in = "NAME.", .name = "NAME", .ext = "" },
+    };
+    for (cases) |c| {
+        const p = fat_parse_name(c.in);
+        try t.expectEqualStrings(c.name, p.name);
+        try t.expectEqualStrings(c.ext, p.ext);
+    }
+}
+
+test "toUpper only folds lowercase ASCII" {
+    const t = std.testing;
+    try t.expectEqual(@as(u8, 'A'), toUpper('a'));
+    try t.expectEqual(@as(u8, 'Z'), toUpper('z'));
+    try t.expectEqual(@as(u8, 'Z'), toUpper('Z'));
+    try t.expectEqual(@as(u8, '5'), toUpper('5'));
+    try t.expectEqual(@as(u8, '_'), toUpper('_'));
+}
+
+test "fat12Byte reads across the sector boundary" {
+    const t = std.testing;
+    var b1: [512]u8 = @splat(0);
+    var b2: [512]u8 = @splat(0);
+    b1[511] = 0xAB;
+    b2[0] = 0xCD;
+
+    try t.expectEqual(@as(u8, 0xAB), fat12Byte(&b1, &b2, 511).*);
+    try t.expectEqual(@as(u8, 0xCD), fat12Byte(&b1, &b2, 512).*);
+    fat12Byte(&b1, &b2, 512).* = 0xEF;
+    try t.expectEqual(@as(u8, 0xEF), b2[0]);
+}
+
+test "is_valid_fat_char rejects spaces, separators and lowercase when asked" {
+    const t = std.testing;
+    try t.expect(is_valid_fat_char('A', false));
+    try t.expect(!is_valid_fat_char('a', false));
+    try t.expect(is_valid_fat_char('a', true));
+    try t.expect(!is_valid_fat_char(' ', true));
+    try t.expect(!is_valid_fat_char('*', true));
+    try t.expect(is_valid_fat_char('_', true));
+}
+
+test "check_needs_lfn accepts plain 8.3 and rejects everything else" {
+    const t = std.testing;
+    try t.expect(!check_needs_lfn("README.TXT"));
+    try t.expect(!check_needs_lfn("12345678.123"));
+    try t.expect(check_needs_lfn("readme.txt"));
+    try t.expect(check_needs_lfn("README.TXTX"));
+    try t.expect(check_needs_lfn("LONGNAME1.TXT"));
+    try t.expect(check_needs_lfn("A.B.C"));
+    try t.expect(check_needs_lfn("with space.txt"));
+    try t.expect(check_needs_lfn("123456789"));
+}
+
+test "generate_short_alias builds an 8.3 tilde alias" {
+    const t = std.testing;
+    var alias: [11]u8 = undefined;
+
+    generate_short_alias("Long Document Name.txt", &alias);
+    try t.expectEqualStrings("LONGDO~1TXT", &alias);
+
+    generate_short_alias("abc", &alias);
+    try t.expectEqualStrings("ABC~1   ", &alias);
+}
+
+test "short name and LFN checksums agree" {
+    const t = std.testing;
+    var entry: [32]u8 = @splat(0);
+    @memcpy(entry[0..11], "FOO     TXT");
+    try t.expectEqual(lfn_checksum("FOO     TXT"), short_name_checksum(&entry));
+}
+
+test "consume_lfn_entry assembles an LFN and validates the checksum" {
+    const t = std.testing;
+    const short_name = "HELLO   TXT";
+    const sum = lfn_checksum(short_name);
+
+    var buffer: [64]u8 = @splat(0);
+    buffer[0] = 0x41; // last LFN entry, sequence 1
+    buffer[11] = 0x0F;
+    buffer[13] = sum;
+    const text = "HELLO";
+    for (text, 0..) |c, i| {
+        const off: usize = if (i < 5) 1 + i * 2 else if (i < 11) 14 + (i - 5) * 2 else 28 + (i - 11) * 2;
+        buffer[off] = c;
+    }
+
+    var lfn: LfnState = .{ .buf = @splat(0), .active = false, .checksum = 0 };
+    try t.expect(consume_lfn_entry(&buffer, 0, &lfn));
+    try t.expect(lfn.active);
+    try t.expectEqual(sum, lfn.checksum);
+    try t.expectEqualStrings("HELLO", std.mem.sliceTo(&lfn.buf, 0));
+
+    // A short entry with a different checksum discards the pending LFN.
+    var short_buf: [32]u8 = @splat(0);
+    @memcpy(short_buf[0..11], "OTHER   TXT");
+    short_buf[11] = 0x20;
+    try t.expect(!consume_lfn_entry(&short_buf, 0, &lfn));
+    try t.expect(!lfn.active);
 }
