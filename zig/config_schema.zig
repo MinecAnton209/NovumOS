@@ -55,13 +55,14 @@ pub const schema = [_]kconfig.Field{
         .name = "ENABLE_IDT_WATCHDOG",
         .default = .{ .bool = true },
         .help = "Interrupt Descriptor Table (IDT) integrity watchdog",
-        .desc = "Periodically validates the hardware IDT gates and descriptor addresses to detect stack corruptions or unauthorized descriptor modifications. Requires ENABLE_SYSENTER=y.",
+        .desc = "Periodically validates the hardware IDT gates and descriptor addresses to detect stack corruptions or unauthorized descriptor modifications.",
     },
     .{
         .name = "ENABLE_IDT_WATCHDOG_SNAPSHOT",
         .default = .{ .bool = true },
         .help = "Save IDT snapshot at boot for later integrity comparison",
         .desc = "Takes a snapshot of the IDT at boot for the watchdog to compare against during runtime validation. Disable to save boot time if IDT watchdog is not used.",
+        .depends_on = "ENABLE_IDT_WATCHDOG",
     },
     .{
         .name = "ENABLE_RSOD_REBOOT",
@@ -74,6 +75,7 @@ pub const schema = [_]kconfig.Field{
         .default = .{ .bool = false },
         .help = "Embed user-mode ELF binaries in kernel image",
         .desc = "Embeds precompiled static user ELF binaries directly into kernel read-only data sections so they can be launched without requiring an underlying disk filesystem.",
+        .depends_on = "ENABLE_NOVA",
     },
     .{
         .name = "ENABLE_FAT_DEBUG",
@@ -104,6 +106,7 @@ pub const schema = [_]kconfig.Field{
         .default = .{ .bool = false },
         .help = "dmesg command: replay recent kernel log output from memory",
         .desc = "Keeps the last 4 KiB of kernel log output (logger messages, boot trace and security events) in a ring buffer and prints it with the dmesg shell command. Requires ENABLE_KERNEL_LOGGING=y to record normal log levels. Disable to drop the 4 KiB buffer and the command.",
+        .depends_on = "ENABLE_KERNEL_LOGGING",
     },
     .{
         .name = "ENABLE_BOOT_TRACE",
@@ -128,12 +131,14 @@ pub const schema = [_]kconfig.Field{
         .default = .{ .bool = true },
         .help = "Audible confirmation tone on boot",
         .desc = "Plays a short confirmation beep through the PC speaker when the kernel completes fundamental subsystem initialization.",
+        .depends_on = "ENABLE_SPEAKER",
     },
     .{
         .name = "ENABLE_ERROR_BEEP",
         .default = .{ .bool = true },
         .help = "Audible alarm tone on kernel panics & errors",
         .desc = "Plays an acoustic warning pattern via the PC speaker when an unhandled exception, assertion failure, or kernel panic occurs.",
+        .depends_on = "ENABLE_SPEAKER",
     },
     .{
         .name = "NOVA_PATH_POLICY_ENABLED",
@@ -164,6 +169,7 @@ pub const schema = [_]kconfig.Field{
         .default = .{ .bool = true },
         .help = "DOOM procedural fire visual demo command",
         .desc = "Enables the classic DOOM PSX procedural fire particle simulation effect in the graphical terminal console.",
+        .depends_on = "ENABLE_QUANTUM",
     },
     .{
         .name = "ENABLE_RUST",
@@ -182,6 +188,7 @@ pub const schema = [_]kconfig.Field{
         .default = .{ .bool = true },
         .help = "Embedded Nova scripts (hello, syscheck)",
         .desc = "Includes built-in diagnostic and demo Nova scripts directly in the kernel image, accessible via the shell without mounting a disk.",
+        .depends_on = "ENABLE_NOVA",
     },
     .{
         .name = "ENABLE_MOUSE",
@@ -194,6 +201,7 @@ pub const schema = [_]kconfig.Field{
         .default = .{ .bool = true },
         .help = "Symmetric Multiprocessing (SMP) multicore support",
         .desc = "Enables MADT table parsing, Local APIC setup, AP trampoline startup, inter-processor interrupts (IPIs), and multicore execution.",
+        .depends_on = "ENABLE_ACPI",
     },
     .{
         .name = "ENABLE_NOVA",

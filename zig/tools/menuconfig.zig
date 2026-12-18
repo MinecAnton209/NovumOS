@@ -16,39 +16,20 @@ const root_opt_keys = [_][]const u8{
     "ENABLE_NOVA",
 };
 
-// Reverse-dependency map: when an option is disabled, these dependent
-// options are also disabled automatically. Mirrors Kconfig semantics.
-// Each entry: "provider" => list of options that depend on it.
-const reverse_deps: [6]struct { provider: []const u8, dependents: []const []const u8 } = .{
-    .{ .provider = "ENABLE_ACPI",       .dependents = &[_][]const u8{"ENABLE_SMP"} },
-    .{ .provider = "ENABLE_SPEAKER",    .dependents = &[_][]const u8{"ENABLE_BOOT_BEEP", "ENABLE_ERROR_BEEP"} },
-    .{ .provider = "ENABLE_NOVA",       .dependents = &[_][]const u8{"ENABLE_EMBEDDED_ELFS", "ENABLE_BUILTIN_SCRIPTS"} },
-    .{ .provider = "ENABLE_QUANTUM",    .dependents = &[_][]const u8{"ENABLE_DOOMFIRE"} },
-    .{ .provider = "ENABLE_IDT_WATCHDOG", .dependents = &[_][]const u8{"ENABLE_IDT_WATCHDOG_SNAPSHOT"} },
-    .{ .provider = "ENABLE_KERNEL_LOGGING", .dependents = &[_][]const u8{"ENABLE_DMESG"} },
-};
-
-fn findRequiredBy(name: []const u8) ?[]const u8 {
-    for (reverse_deps) |rd| {
-        if (std.mem.eql(u8, rd.provider, name)) return rd.provider;
-    }
-    return null;
-}
-
-fn findDependents(name: []const u8) ?[]const []const u8 {
-    for (reverse_deps) |rd| {
-        if (std.mem.eql(u8, rd.provider, name)) return rd.dependents;
-    }
-    return null;
-}
-
+// Dependencies come from the schema (kconfig.Field.depends_on), so the menu,
+// the help dialog and the kernel build agree on one source of truth.
 fn findProvider(name: []const u8) ?[]const u8 {
-    for (reverse_deps) |rd| {
-        for (rd.dependents) |dep| {
-            if (std.mem.eql(u8, dep, name)) return rd.provider;
-        }
+    for (schema) |f| {
+        if (std.mem.eql(u8, f.name, name)) return f.depends_on;
     }
     return null;
+}
+
+fn isBoolEnabled(vals: []const kconfig.Option, name: []const u8) bool {
+    for (schema, 0..) |f, i| {
+        if (std.mem.eql(u8, f.name, name)) return vals[i] == .bool and vals[i].bool;
+    }
+    return false;
 }
 
 const submenu_defs = [_]struct { name: []const u8, keys: []const []const u8, children: []const usize }{
@@ -84,10 +65,12 @@ const Group = struct {
 
 fn schemaIndex(comptime name: []const u8) usize {
     @setEvalBranchQuota(10000);
-    for (schema, 0..) |f, i| {
-        if (std.mem.eql(u8, f.name, name)) return i;
-    }
-    @compileError("menuconfig: key not in schema: " ++ name);
+    return comptime blk: {
+        for (schema, 0..) |f, i| {
+            if (std.mem.eql(u8, f.name, name)) break :blk i;
+        }
+        @compileError("menuconfig: key not in schema: " ++ name);
+    };
 }
 
 const MenuItem = union(enum) {
@@ -202,6 +185,9 @@ var original: []const u8 = "";
 var values: [schema.len]kconfig.Option = undefined;
 var saved_values: [schema.len]kconfig.Option = undefined;
 var config_file_exists: bool = true;
+// Edited strings must outlive saved_values snapshots, so they are allocated
+// in a session arena instead of pointing into reusable buffers.
+var value_arena: std.heap.ArenaAllocator = undefined;
 
 fn isDirty() bool {
     if (!config_file_exists) return true;
@@ -239,10 +225,14 @@ var save_modal_btn: enum(u1) { ok = 0, cancel = 1 } = .ok;
 var confirm_modal_btn: enum(u2) { yes = 0, no = 1, cancel = 2 } = .yes;
 var edit_modal_btn: enum(u1) { ok = 0, cancel = 1 } = .ok;
 
-var mode: enum { nav, edit, help, save_dialog, confirm } = .nav;
+var mode: enum { nav, edit, help, save_dialog, confirm, search } = .nav;
 var edit_target: usize = 0;
-var edit_buf: [16]u8 = undefined;
+var edit_buf: [64]u8 = undefined;
 var edit_len: usize = 0;
+var search_buf: [64]u8 = undefined;
+var search_len: usize = 0;
+var search_from: usize = 0;
+var search_last: ?usize = null;
 var status: []const u8 = "";
 var status_buf: [256]u8 = undefined;
 var g_io: std.Io = undefined;
@@ -257,6 +247,17 @@ fn readText(io: std.Io, alloc: std.mem.Allocator, path: []const u8) ?[]const u8 
             std.process.exit(1);
         },
     };
+}
+
+/// Re-point str values into `original` after it has been replaced: slices
+/// from the old buffer (or from defconfig) would otherwise dangle.
+fn reparseStrValues() void {
+    inline for (schema, 0..) |f, i| {
+        switch (f.default) {
+            .str => |d| values[i] = .{ .str = kconfig.get([]const u8, schema, original, f.name) orelse d },
+            else => {},
+        }
+    }
 }
 
 /// True when text contains an active CONFIG_<name>= line.
@@ -324,6 +325,7 @@ fn syncNewKeys(alloc: std.mem.Allocator, defconfig_text: []const u8) usize {
     };
     alloc.free(original);
     original = merged;
+    reparseStrValues();
     saved_values = values;
     return added;
 }
@@ -490,47 +492,30 @@ fn render(win: vaxis.Window) void {
 
     // Dialog instructions
     if (dh >= 10) {
-        if (current_menu == null) {
-            _ = dialog_box.print(&[_]vaxis.Segment{
-                .{ .text = "Arrow keys navigate the menu. ", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
-                .{ .text = "<Enter>", .style = .{ .fg = col_tag, .bg = col_dialog_bg, .bold = true } },
-                .{ .text = " selects submenus ---> or edits.", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
-            }, .{ .row_offset = 0, .col_offset = 1, .wrap = .none });
+        _ = dialog_box.print(&[_]vaxis.Segment{
+            .{ .text = "Arrows navigate  ", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
+            .{ .text = "<Enter>", .style = .{ .fg = col_tag, .bg = col_dialog_bg, .bold = true } },
+            .{ .text = " select/edit  ", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
+            .{ .text = "<Space>", .style = .{ .fg = col_tag, .bg = col_dialog_bg, .bold = true } },
+            .{ .text = " toggle  ", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
+            .{ .text = "[*]", .style = .{ .fg = col_tag, .bg = col_dialog_bg, .bold = true } },
+            .{ .text = " on  ", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
+            .{ .text = "[ ]", .style = .{ .fg = col_tag, .bg = col_dialog_bg, .bold = true } },
+            .{ .text = " off", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
+        }, .{ .row_offset = 0, .col_offset = 1, .wrap = .none });
 
-            _ = dialog_box.print(&[_]vaxis.Segment{
-                .{ .text = "<s>", .style = .{ .fg = col_hotkey, .bg = col_dialog_bg, .bold = true } },
-                .{ .text = " to save, ", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
-                .{ .text = "<Esc>", .style = .{ .fg = col_tag, .bg = col_dialog_bg, .bold = true } },
-                .{ .text = " / ", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
-                .{ .text = "<q>", .style = .{ .fg = col_hotkey, .bg = col_dialog_bg, .bold = true } },
-                .{ .text = " to exit, ", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
-                .{ .text = "<?>", .style = .{ .fg = col_tag, .bg = col_dialog_bg, .bold = true } },
-                .{ .text = " for Help.", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
-            }, .{ .row_offset = 1, .col_offset = 1, .wrap = .none });
-        } else {
-            _ = dialog_box.print(&[_]vaxis.Segment{
-                .{ .text = "Arrow keys navigate the menu. ", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
-                .{ .text = "<Enter>", .style = .{ .fg = col_tag, .bg = col_dialog_bg, .bold = true } },
-                .{ .text = " edits, ", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
-                .{ .text = "<Space>", .style = .{ .fg = col_tag, .bg = col_dialog_bg, .bold = true } },
-                .{ .text = " toggles.", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
-            }, .{ .row_offset = 0, .col_offset = 1, .wrap = .none });
-
-            _ = dialog_box.print(&[_]vaxis.Segment{
-                .{ .text = "<s>", .style = .{ .fg = col_hotkey, .bg = col_dialog_bg, .bold = true } },
-                .{ .text = " to save, ", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
-                .{ .text = "<Esc>", .style = .{ .fg = col_tag, .bg = col_dialog_bg, .bold = true } },
-                .{ .text = " / ", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
-                .{ .text = "<q>", .style = .{ .fg = col_hotkey, .bg = col_dialog_bg, .bold = true } },
-                .{ .text = " to go back, ", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
-                .{ .text = "<?>", .style = .{ .fg = col_tag, .bg = col_dialog_bg, .bold = true } },
-                .{ .text = " for Help. Legend: ", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
-                .{ .text = "[*]", .style = .{ .fg = col_tag, .bg = col_dialog_bg, .bold = true } },
-                .{ .text = " enabled  ", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
-                .{ .text = "[ ]", .style = .{ .fg = col_tag, .bg = col_dialog_bg, .bold = true } },
-                .{ .text = " disabled", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
-            }, .{ .row_offset = 1, .col_offset = 1, .wrap = .none });
-        }
+        _ = dialog_box.print(&[_]vaxis.Segment{
+            .{ .text = "<s>", .style = .{ .fg = col_hotkey, .bg = col_dialog_bg, .bold = true } },
+            .{ .text = " save  ", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
+            .{ .text = "</>", .style = .{ .fg = col_tag, .bg = col_dialog_bg, .bold = true } },
+            .{ .text = " search  ", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
+            .{ .text = "<r>", .style = .{ .fg = col_hotkey, .bg = col_dialog_bg, .bold = true } },
+            .{ .text = " reset  ", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
+            .{ .text = "<?>", .style = .{ .fg = col_tag, .bg = col_dialog_bg, .bold = true } },
+            .{ .text = " help  ", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
+            .{ .text = "<q>", .style = .{ .fg = col_hotkey, .bg = col_dialog_bg, .bold = true } },
+            .{ .text = " exit", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
+        }, .{ .row_offset = 1, .col_offset = 1, .wrap = .none });
     }
 
     // Inner Menu Box
@@ -704,6 +689,7 @@ fn render(win: vaxis.Window) void {
         .edit => renderEditModal(win, arena),
         .save_dialog => renderSaveModal(win),
         .confirm => renderConfirmModal(win),
+        .search => renderSearchModal(win, arena),
     }
 }
 
@@ -855,8 +841,13 @@ fn renderEditModal(win: vaxis.Window, arena: std.mem.Allocator) void {
         .style = .{ .fg = col_title, .bg = col_dialog_bg, .bold = true },
     }}, .{ .row_offset = @intCast(my), .col_offset = @intCast(mx + @as(i17, @intCast(tx))), .wrap = .none });
 
+    const prompt = switch (f.default) {
+        .int => "Please enter a decimal value:",
+        .str => "Please enter a text value:",
+        .bool => "",
+    };
     _ = modal.print(&[_]vaxis.Segment{.{
-        .text = "Please enter a decimal value:",
+        .text = prompt,
         .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg },
     }}, .{ .row_offset = 0, .col_offset = 2, .wrap = .none });
 
@@ -915,12 +906,12 @@ fn renderEditModal(win: vaxis.Window, arena: std.mem.Allocator) void {
             .{ .text = "< Cancel >", .style = .{ .fg = col_sel_fg, .bg = col_sel_bg, .bold = true } }
         else
             .{ .text = "< Cancel >", .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg } },
-    }, .{ .row_offset = modal.height - 1, .col_offset = 12, .wrap = .none });
+    }, .{ .row_offset = modal.height - 2, .col_offset = 12, .wrap = .none });
 }
 
 fn renderConfirmModal(win: vaxis.Window) void {
     const mw: u16 = @min(win.width -| 4, 52);
-    const mh: u16 = 8;
+    const mh: u16 = @min(win.height -| 2, 8);
     const mx: i17 = @intCast((win.width -| mw) / 2);
     const my: i17 = @intCast((win.height -| mh) / 2);
 
@@ -1122,6 +1113,71 @@ fn renderSaveModal(win: vaxis.Window) void {
     }, .{ .row_offset = modal.height - 2, .col_offset = 12, .wrap = .none });
 }
 
+fn renderSearchModal(win: vaxis.Window, arena: std.mem.Allocator) void {
+    const mw: u16 = @min(win.width -| 4, 56);
+    const mh: u16 = @min(win.height -| 2, 9);
+    const mx: i17 = @intCast((win.width -| mw) / 2);
+    const my: i17 = @intCast((win.height -| mh) / 2);
+
+    drawShadow(win, mx, my, mw, mh);
+
+    const modal = win.child(.{
+        .x_off = mx,
+        .y_off = my,
+        .width = mw,
+        .height = mh,
+        .border = .{
+            .where = .all,
+            .glyphs = .single_square,
+            .style = .{ .fg = col_dialog_border, .bg = col_dialog_bg },
+        },
+    });
+    modal.fill(.{
+        .char = .{ .grapheme = " ", .width = 1 },
+        .style = .{ .bg = col_dialog_bg },
+    });
+
+    const title_str = " Search Configuration ";
+    const tx: u16 = if (mw > title_str.len) @intCast((mw - @as(u16, @intCast(title_str.len))) / 2) else 1;
+    _ = win.print(&[_]vaxis.Segment{.{
+        .text = title_str,
+        .style = .{ .fg = col_title, .bg = col_dialog_bg, .bold = true },
+    }}, .{ .row_offset = @intCast(my), .col_offset = @intCast(mx + @as(i17, @intCast(tx))), .wrap = .none });
+
+    const input_line = modal.child(.{
+        .x_off = 2,
+        .y_off = 1,
+        .width = if (mw > 6) mw - 6 else mw,
+        .height = 3,
+        .border = .{
+            .where = .all,
+            .glyphs = .single_square,
+            .style = .{ .fg = col_dialog_border, .bg = col_input_bg },
+        },
+    });
+    input_line.fill(.{
+        .char = .{ .grapheme = " ", .width = 1 },
+        .style = .{ .bg = col_input_bg },
+    });
+    const input_text = std.fmt.allocPrint(arena, " {s}_", .{search_buf[0..search_len]}) catch "";
+    _ = input_line.print(&[_]vaxis.Segment{.{
+        .text = input_text,
+        .style = .{ .fg = col_input_fg, .bg = col_input_bg, .bold = true },
+    }}, .{ .row_offset = 0, .col_offset = 0, .wrap = .none });
+
+    if (status.len > 0) {
+        _ = modal.print(&[_]vaxis.Segment{.{
+            .text = status,
+            .style = .{ .fg = col_hotkey, .bg = col_dialog_bg, .bold = true },
+        }}, .{ .row_offset = 5, .col_offset = 2, .wrap = .word });
+    }
+
+    _ = modal.print(&[_]vaxis.Segment{.{
+        .text = "Enter = next match, Esc = cancel.",
+        .style = .{ .fg = col_tag, .bg = col_dialog_bg },
+    }}, .{ .row_offset = 7, .col_offset = 2, .wrap = .none });
+}
+
 fn saveDialogKey(key: vaxis.Key) void {
     if (key.matches(vaxis.Key.left, .{}) or key.matches(vaxis.Key.right, .{}) or key.matches(vaxis.Key.tab, .{})) {
         save_modal_btn = if (save_modal_btn == .ok) .cancel else .ok;
@@ -1147,13 +1203,6 @@ fn requestQuit() void {
 }
 
 var dep_err_buf: [256]u8 = undefined;
-
-fn isBoolEnabled(vals: []const kconfig.Option, name: []const u8) bool {
-    for (schema, 0..) |f, i| {
-        if (std.mem.eql(u8, f.name, name)) return vals[i] == .bool and vals[i].bool;
-    }
-    return false;
-}
 
 /// Returns a message naming the first enabled option whose provider is off, or null when consistent.
 fn findDependencyConflict(vals: []const kconfig.Option, buf: []u8) ?[]const u8 {
@@ -1192,6 +1241,7 @@ fn doSave() bool {
     };
     g_alloc.free(original);
     original = new_text;
+    reparseStrValues();
     saved_values = values;
     config_file_exists = true;
     status = "Configuration saved to .config";
@@ -1199,17 +1249,90 @@ fn doSave() bool {
 }
 
 fn cascadeDisable(name: []const u8) void {
-    if (findDependents(name)) |deps| {
-        for (deps) |dep| {
-            for (schema, 0..) |f, i| {
-                if (std.mem.eql(u8, f.name, dep)) {
-                    if (values[i] == .bool and values[i].bool) {
-                        values[i] = .{ .bool = false };
-                    }
-                }
-            }
+    for (schema, 0..) |f, i| {
+        const provider = f.depends_on orelse continue;
+        if (!std.mem.eql(u8, provider, name)) continue;
+        if (values[i] == .bool and values[i].bool) {
+            values[i] = .{ .bool = false };
+            cascadeDisable(f.name);
         }
     }
+}
+
+/// Set a bool option while keeping the dependency graph consistent.
+/// Returns false (with a status message) when the provider is off.
+fn setBool(idx: usize, want: bool) bool {
+    if (values[idx] != .bool) return false;
+    if (values[idx].bool == want) return true;
+    if (want) {
+        if (schema[idx].depends_on) |provider| {
+            if (!isBoolEnabled(values[0..], provider)) {
+                status = std.fmt.bufPrint(&status_buf,
+                    "Cannot enable {s}: requires CONFIG_{s}=y first",
+                    .{ schema[idx].name, provider }) catch "requires dependency";
+                return false;
+            }
+        }
+    } else {
+        cascadeDisable(schema[idx].name);
+    }
+    values[idx] = .{ .bool = want };
+    status = "";
+    return true;
+}
+
+fn resetOption(idx: usize) void {
+    switch (schema[idx].default) {
+        .bool => |b| {
+            if (!setBool(idx, b)) return;
+        },
+        .int => |v| values[idx] = .{ .int = v },
+        .str => |s| values[idx] = .{ .str = s },
+    }
+    status = std.fmt.bufPrint(&status_buf, "reset CONFIG_{s} to default", .{schema[idx].name}) catch "reset to default";
+}
+
+fn beginEdit(idx: usize) void {
+    edit_target = idx;
+    edit_modal_btn = .ok;
+    switch (values[idx]) {
+        .int => |iv| edit_len = (std.fmt.bufPrint(&edit_buf, "{d}", .{iv}) catch unreachable).len,
+        .str => |sv| {
+            edit_len = @min(sv.len, edit_buf.len);
+            @memcpy(edit_buf[0..edit_len], sv[0..edit_len]);
+        },
+        .bool => return,
+    }
+    mode = .edit;
+}
+
+fn commitEdit() bool {
+    const field = schema[edit_target];
+    const text = edit_buf[0..edit_len];
+    switch (field.default) {
+        .bool => return false,
+        .int => {
+            const v = std.fmt.parseInt(u32, text, 10) catch {
+                status = "not a valid u32";
+                return false;
+            };
+            values[edit_target] = .{ .int = v };
+        },
+        .str => {
+            if (std.mem.indexOfScalar(u8, text, '"') != null) {
+                status = "text value cannot contain '\"'";
+                return false;
+            }
+            const dup = value_arena.allocator().dupe(u8, text) catch {
+                status = "out of memory";
+                return false;
+            };
+            values[edit_target] = .{ .str = dup };
+        },
+    }
+    mode = .nav;
+    status = "";
+    return true;
 }
 
 fn performSelectAction() void {
@@ -1228,36 +1351,8 @@ fn performSelectAction() void {
         },
         .opt => |idx| {
             switch (values[idx]) {
-                .bool => |bv| {
-                    if (!bv) {
-                        // Enabling: check that required provider is on
-                        if (findProvider(schema[idx].name)) |provider| {
-                            var provider_on = false;
-                            inline for (schema, 0..) |f, i| {
-                                if (std.mem.eql(u8, f.name, provider)) {
-                                    if (values[i] == .bool and values[i].bool) provider_on = true;
-                                }
-                            }
-                            if (!provider_on) {
-                                status = std.fmt.bufPrint(&status_buf,
-                                    "Cannot enable {s}: requires CONFIG_{s}=y first",
-                                    .{ schema[idx].name, provider }) catch "requires dependency";
-                                return;
-                            }
-                        }
-                    } else {
-                        // Disabling: cascade-disable dependents
-                        cascadeDisable(schema[idx].name);
-                    }
-                    values[idx] = .{ .bool = !bv };
-                },
-                .int => |iv| {
-                    edit_target = idx;
-                    edit_len = (std.fmt.bufPrint(&edit_buf, "{d}", .{iv}) catch unreachable).len;
-                    edit_modal_btn = .ok;
-                    mode = .edit;
-                },
-                else => {},
+                .bool => |bv| _ = setBool(idx, !bv),
+                .int, .str => beginEdit(idx),
             }
         },
     }
@@ -1272,6 +1367,112 @@ fn performExitAction() void {
         status = "";
     } else {
         requestQuit();
+    }
+}
+
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        var match = true;
+        for (needle, 0..) |c, j| {
+            if (std.ascii.toLower(haystack[i + j]) != std.ascii.toLower(c)) {
+                match = false;
+                break;
+            }
+        }
+        if (match) return true;
+    }
+    return false;
+}
+
+fn matchesQuery(f: kconfig.Field, query: []const u8) bool {
+    return containsIgnoreCase(f.name, query) or
+        containsIgnoreCase(f.help, query) or
+        containsIgnoreCase(f.desc, query);
+}
+
+fn findMatch(query: []const u8, start: usize) ?usize {
+    if (query.len == 0) return null;
+    var off: usize = 0;
+    while (off < schema.len) : (off += 1) {
+        const i = (start + off) % schema.len;
+        if (matchesQuery(schema[i], query)) return i;
+    }
+    return null;
+}
+
+fn findRowInSubmenu(si: usize, target: usize, path: *[8]usize, depth: *usize) ?usize {
+    if (depth.* >= path.len) return null;
+    path[depth.*] = si;
+    depth.* += 1;
+    for (submenus[si].opt_indices, 0..) |oi, r| {
+        if (oi == target) return r;
+    }
+    for (submenus[si].children) |c| {
+        if (findRowInSubmenu(c, target, path, depth)) |r| return r;
+    }
+    depth.* -= 1;
+    return null;
+}
+
+/// Open the menus leading to `target` and put the cursor on its row.
+fn goToOption(target: usize) void {
+    for (root_items, 0..) |it, r| {
+        switch (it) {
+            .opt => |oi| if (oi == target) {
+                current_menu = null;
+                menu_depth = 0;
+                cursor = r;
+                scroll = 0;
+                return;
+            },
+            .submenu => |si| {
+                var path: [8]usize = undefined;
+                var depth: usize = 0;
+                if (findRowInSubmenu(si, target, &path, &depth)) |row| {
+                    for (0..depth) |k| {
+                        menu_stack[k] = if (k == 0) null else path[k - 1];
+                        menu_cursor_stack[k] = 0;
+                    }
+                    menu_depth = depth;
+                    current_menu = path[depth - 1];
+                    cursor = row;
+                    scroll = 0;
+                    return;
+                }
+            },
+        }
+    }
+}
+
+fn searchKey(key: vaxis.Key) void {
+    if (key.matches(vaxis.Key.escape, .{}) or key.matches('c', .{ .ctrl = true })) {
+        mode = .nav;
+        status = "";
+        return;
+    }
+    if (key.matches(vaxis.Key.enter, .{})) {
+        const start = if (search_last) |last| (last + 1) % schema.len else search_from;
+        if (findMatch(search_buf[0..search_len], start)) |idx| {
+            search_last = idx;
+            goToOption(idx);
+            status = std.fmt.bufPrint(&status_buf, "match: CONFIG_{s} (Enter = next)", .{schema[idx].name}) catch "match";
+        } else {
+            status = "no match";
+        }
+        return;
+    }
+    if (key.matches(vaxis.Key.backspace, .{})) {
+        if (search_len > 0) search_len -= 1;
+        search_last = null;
+        return;
+    }
+    if (key.codepoint >= 32 and key.codepoint < 127 and !key.mods.ctrl and !key.mods.alt and search_len < search_buf.len) {
+        search_buf[search_len] = @intCast(key.codepoint);
+        search_len += 1;
+        search_last = null;
     }
 }
 
@@ -1345,29 +1546,29 @@ fn navKey(key: vaxis.Key) void {
         return;
     }
 
-    // Direct hotkeys for bool toggle: y / n
+    // Direct hotkeys for bool toggle: y / n, honouring dependencies.
     if (key.matches('y', .{}) or key.matches('Y', .{})) {
-        if (optUnderCursor()) |idx| {
-            switch (values[idx]) {
-                .bool => {
-                    values[idx] = .{ .bool = true };
-                    status = "";
-                },
-                else => {},
-            }
-        }
+        if (optUnderCursor()) |idx| _ = setBool(idx, true);
         return;
     }
     if (key.matches('n', .{}) or key.matches('N', .{})) {
-        if (optUnderCursor()) |idx| {
-            switch (values[idx]) {
-                .bool => {
-                    values[idx] = .{ .bool = false };
-                    status = "";
-                },
-                else => {},
-            }
-        }
+        if (optUnderCursor()) |idx| _ = setBool(idx, false);
+        return;
+    }
+
+    // Reset the highlighted option to its schema default.
+    if (key.matches('r', .{}) or key.matches('R', .{})) {
+        if (optUnderCursor()) |idx| resetOption(idx);
+        return;
+    }
+
+    // Search across every option; Enter cycles through matches.
+    if (key.matches('/', .{})) {
+        search_len = 0;
+        search_last = null;
+        search_from = optUnderCursor() orelse 0;
+        status = "";
+        mode = .search;
         return;
     }
 
@@ -1412,22 +1613,21 @@ fn editKey(key: vaxis.Key) void {
             status = "";
             return;
         }
-        if (parseEdit(edit_buf[0..edit_len])) |v| {
-            values[edit_target] = .{ .int = v };
-            mode = .nav;
-            status = "";
-        } else {
-            status = "not a valid u32";
-        }
+        _ = commitEdit();
         return;
     }
     if (key.matches(vaxis.Key.backspace, .{})) {
         if (edit_len > 0) edit_len -= 1;
         return;
     }
-    if (key.codepoint >= '0' and key.codepoint <= '9' and
-        !key.mods.ctrl and !key.mods.alt and edit_len < edit_buf.len)
-    {
+    if (key.mods.ctrl or key.mods.alt or edit_len >= edit_buf.len) return;
+    const is_str = switch (schema[edit_target].default) {
+        .str => true,
+        else => false,
+    };
+    const printable = key.codepoint >= 32 and key.codepoint < 127;
+    const is_digit = key.codepoint >= '0' and key.codepoint <= '9';
+    if (printable and (is_str or is_digit)) {
         edit_buf[edit_len] = @intCast(key.codepoint);
         edit_len += 1;
     }
@@ -1513,6 +1713,7 @@ fn handleKey(key: vaxis.Key) void {
         .help => helpKey(key),
         .save_dialog => saveDialogKey(key),
         .confirm => confirmKey(key),
+        .search => searchKey(key),
     }
 }
 
@@ -1539,18 +1740,18 @@ fn handleNavMouse(mouse: vaxis.Mouse, win: vaxis.Window) void {
     const inner_h: u16 = if (dh > 7) dh - 6 else 2;
     const inner_w: u16 = if (dw > 4) dw - 4 else dw;
 
-    const list_y_start: i16 = dy + inner_top + 2;
+    const list_y_start: i16 = dy + inner_top + 1;
     const list_h: i16 = @intCast(if (inner_h > 2) inner_h - 2 else 0);
-    const list_x_start: i16 = dx + 3;
-    const list_x_end: i16 = dx + @as(i16, @intCast(inner_w));
+    const list_x_start: i16 = dx + 2;
+    const list_x_end: i16 = dx + @as(i16, @intCast(inner_w)) - 2;
 
     const is_in_list = (mouse.col >= list_x_start and mouse.col <= list_x_end and
         mouse.row >= list_y_start and mouse.row < list_y_start + list_h);
 
-    const btn_y: i16 = dy + @as(i16, @intCast(dh)) - 2;
+    const btn_y: i16 = dy + @as(i16, @intCast(dh)) - 3;
     const btn_str_len: u16 = 48;
     const btn_start: u16 = if (dw > btn_str_len) (dw - btn_str_len) / 2 else 1;
-    const btn_x: i16 = dx + 1 + @as(i16, @intCast(btn_start));
+    const btn_x: i16 = dx + @as(i16, @intCast(btn_start));
 
     // Hover / motion tracking
     if (mouse.type == .motion or mouse.type == .drag) {
@@ -1648,7 +1849,7 @@ fn handleEditMouse(mouse: vaxis.Mouse, win: vaxis.Window) void {
     const my: i16 = @intCast((win.height -| mh) / 2);
 
     const btn_y: i16 = my + @as(i16, @intCast(mh)) - 2;
-    const btn_x: i16 = mx + 1 + 12;
+    const btn_x: i16 = mx + 12;
 
     if (mouse.type == .motion or mouse.type == .drag) {
         if (mouse.row == btn_y) {
@@ -1666,13 +1867,7 @@ fn handleEditMouse(mouse: vaxis.Mouse, win: vaxis.Window) void {
     if (mouse.row == btn_y) {
         if (mouse.col >= btn_x and mouse.col < btn_x + 10) {
             // <  Ok  >
-            if (parseEdit(edit_buf[0..edit_len])) |v| {
-                values[edit_target] = .{ .int = v };
-                mode = .nav;
-                status = "";
-            } else {
-                status = "not a valid u32";
-            }
+            _ = commitEdit();
             return;
         }
         if (mouse.col >= btn_x + 10 and mouse.col < btn_x + 24) {
@@ -1693,12 +1888,12 @@ fn handleEditMouse(mouse: vaxis.Mouse, win: vaxis.Window) void {
 
 fn handleSaveMouse(mouse: vaxis.Mouse, win: vaxis.Window) void {
     const mw: u16 = @min(win.width -| 4, 56);
-    const mh: u16 = 9;
+    const mh: u16 = @min(win.height -| 2, 11);
     const mx: i16 = @intCast((win.width -| mw) / 2);
     const my: i16 = @intCast((win.height -| mh) / 2);
 
-    const btn_y: i16 = my + @as(i16, @intCast(mh)) - 3;
-    const btn_x: i16 = mx + 1 + 12;
+    const btn_y: i16 = my + @as(i16, @intCast(mh)) - 2;
+    const btn_x: i16 = mx + 12;
 
     if (mouse.type == .motion or mouse.type == .drag) {
         if (mouse.row == btn_y) {
@@ -1736,16 +1931,16 @@ fn handleSaveMouse(mouse: vaxis.Mouse, win: vaxis.Window) void {
 
 fn handleConfirmMouse(mouse: vaxis.Mouse, win: vaxis.Window) void {
     const mw: u16 = @min(win.width -| 4, 52);
-    const mh: u16 = 8;
+    const mh: u16 = @min(win.height -| 2, 8);
     const mx: i16 = @intCast((win.width -| mw) / 2);
     const my: i16 = @intCast((win.height -| mh) / 2);
 
-    const btn_y: i16 = my + @as(i16, @intCast(mh)) - 3;
+    const btn_y: i16 = my + @as(i16, @intCast(mh)) - 2;
 
     if (mouse.type == .motion or mouse.type == .drag) {
         if (mouse.row == btn_y) {
             if (isDirty()) {
-                const btn_x: i16 = mx + 1 + 6;
+                const btn_x: i16 = mx + 6;
                 if (mouse.col >= btn_x and mouse.col < btn_x + 9) {
                     confirm_modal_btn = .yes;
                 } else if (mouse.col >= btn_x + 9 and mouse.col < btn_x + 19) {
@@ -1754,7 +1949,7 @@ fn handleConfirmMouse(mouse: vaxis.Mouse, win: vaxis.Window) void {
                     confirm_modal_btn = .cancel;
                 }
             } else {
-                const btn_x: i16 = mx + 1 + 14;
+                const btn_x: i16 = mx + 14;
                 if (mouse.col >= btn_x and mouse.col < btn_x + 11) {
                     confirm_modal_btn = .yes;
                 } else if (mouse.col >= btn_x + 11 and mouse.col < btn_x + 24) {
@@ -1768,7 +1963,7 @@ fn handleConfirmMouse(mouse: vaxis.Mouse, win: vaxis.Window) void {
     if (mouse.button != .left or mouse.type != .press) return;
 
     if (isDirty()) {
-        const btn_x: i16 = mx + 1 + 6;
+        const btn_x: i16 = mx + 6;
         if (mouse.row == btn_y) {
             if (mouse.col >= btn_x and mouse.col < btn_x + 9) {
                 // < Yes >
@@ -1787,7 +1982,7 @@ fn handleConfirmMouse(mouse: vaxis.Mouse, win: vaxis.Window) void {
             }
         }
     } else {
-        const btn_x: i16 = mx + 1 + 14;
+        const btn_x: i16 = mx + 14;
         if (mouse.row == btn_y) {
             if (mouse.col >= btn_x and mouse.col < btn_x + 11) {
                 // < Yes >
@@ -1816,6 +2011,7 @@ fn handleMouse(mouse: vaxis.Mouse, win: vaxis.Window) void {
         .help => handleHelpMouse(mouse, win),
         .save_dialog => handleSaveMouse(mouse, win),
         .confirm => handleConfirmMouse(mouse, win),
+        .search => {},
     }
 }
 
@@ -1826,6 +2022,8 @@ pub fn main(init: std.process.Init) !void {
     g_alloc = alloc;
     frame_arena = std.heap.ArenaAllocator.init(alloc);
     defer frame_arena.deinit();
+    value_arena = std.heap.ArenaAllocator.init(alloc);
+    defer value_arena.deinit();
 
     const source: []const u8 = blk: {
         if (readText(io, alloc, ".config")) |t| {
@@ -1864,8 +2062,8 @@ pub fn main(init: std.process.Init) !void {
 
     // A stale .config may predate newly added options: append them now so
     // the file stays complete. Values come from defconfig (schema defaults
-    // when defconfig lacks them too). Effective configuration is unchanged.
-    // defconfig_text outlives main so str values aliasing it stay valid.
+    // when defconfig lacks them too). Effective configuration is unchanged;
+    // str values are re-resolved from the merged .config afterwards.
     if (config_file_exists) {
         const defconfig_text: []const u8 = readText(io, alloc, "defconfig") orelse "";
         defer if (defconfig_text.len > 0) alloc.free(defconfig_text);
@@ -2069,4 +2267,67 @@ test "isDirty accurately detects modifications and reversions" {
     // Revert it back
     values[0] = saved_values[0];
     try std.testing.expect(!isDirty());
+}
+
+test "schema dependencies point at bool options" {
+    for (schema) |f| {
+        const provider = f.depends_on orelse continue;
+        var found = false;
+        for (schema) |g| {
+            if (!std.mem.eql(u8, g.name, provider)) continue;
+            found = true;
+            switch (g.default) {
+                .bool => {},
+                else => return error.ProviderNotBool,
+            }
+        }
+        try std.testing.expect(found);
+    }
+}
+
+test "setBool refuses to enable without its provider and cascades on disable" {
+    values = defaultValues();
+    saved_values = values;
+    try std.testing.expect(setBool(schemaIndex("ENABLE_ACPI"), false));
+    try std.testing.expectEqual(false, values[schemaIndex("ENABLE_SMP")].bool);
+    try std.testing.expect(!setBool(schemaIndex("ENABLE_SMP"), true));
+    values = defaultValues();
+    saved_values = values;
+}
+
+test "cascadeDisable walks the dependency chain transitively" {
+    values = defaultValues();
+    saved_values = values;
+    _ = setBool(schemaIndex("ENABLE_IDT_WATCHDOG"), true);
+    _ = setBool(schemaIndex("ENABLE_IDT_WATCHDOG_SNAPSHOT"), true);
+    cascadeDisable("ENABLE_IDT_WATCHDOG");
+    try std.testing.expectEqual(false, values[schemaIndex("ENABLE_IDT_WATCHDOG_SNAPSHOT")].bool);
+    values = defaultValues();
+    saved_values = values;
+}
+
+test "search matches names, help and descriptions case-insensitively" {
+    try std.testing.expect(containsIgnoreCase("ENABLE_IDT_WATCHDOG", "idt_watch"));
+    try std.testing.expect(!containsIgnoreCase("ENABLE_IDT_WATCHDOG", "uart"));
+    const first = findMatch("watchdog", 0).?;
+    try std.testing.expect(std.mem.eql(u8, schema[first].name, "ENABLE_IDT_WATCHDOG"));
+    const next = findMatch("watchdog", first + 1).?;
+    try std.testing.expect(next != first);
+    try std.testing.expectEqual(@as(?usize, null), findMatch("no such option xyz", 0));
+}
+
+test "goToOption opens the nested menus leading to an option" {
+    values = defaultValues();
+    saved_values = values;
+    // "Shell / Display" (index 5) is nested under "Drivers" (index 4).
+    goToOption(schemaIndex("ENABLE_CLOCK_IN_PROMPT"));
+    try std.testing.expectEqual(@as(?usize, 5), current_menu);
+    try std.testing.expectEqual(@as(usize, 2), menu_depth);
+    try std.testing.expectEqual(@as(?usize, null), menu_stack[0]);
+    try std.testing.expectEqual(@as(?usize, 4), menu_stack[1]);
+    try std.testing.expectEqual(@as(usize, 0), cursor);
+    current_menu = null;
+    menu_depth = 0;
+    cursor = 0;
+    scroll = 0;
 }

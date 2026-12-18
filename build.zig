@@ -25,7 +25,14 @@ pub fn build(b: *std.Build) void {
         break :blk Cfg{ .text = "", .source = "(schema defaults)" };
     };
 
-    b.dependOnFileContents(b.path(".config"));
+    // dependOnFileContents cannot track a file that does not exist yet, so
+    // once .config exists track its contents, otherwise watch the directory
+    // to notice it being created.
+    if (std.Io.Dir.cwd().access(b.graph.io, ".config", .{})) |_| {
+        b.dependOnFileContents(b.path(".config"));
+    } else |_| {
+        b.dependOnDirectoryMetadata(b.path("."));
+    }
     b.dependOnFileContents(b.path("defconfig"));
 
     if (kconfig.validate(&cfg_schema.schema, cfg.text)) |d| {

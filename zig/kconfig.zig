@@ -8,6 +8,8 @@ pub const Field = struct {
     default: Option,
     help: []const u8,
     desc: []const u8 = "",
+    /// Name of the bool option this one requires to be enabled, if any.
+    depends_on: ?[]const u8 = null,
 };
 
 pub const ErrorKind = enum {
