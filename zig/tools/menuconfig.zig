@@ -40,10 +40,10 @@ const submenu_defs = [_]struct { name: []const u8, keys: []const []const u8, chi
     }, .children = &.{} },
     .{ .name = "Audio", .keys = &.{ "ENABLE_BOOT_BEEP", "ENABLE_ERROR_BEEP" }, .children = &.{} },
     .{ .name = "Shell / System", .keys = &.{
-        "ENABLE_DEBUG_COMMANDS", "ENABLE_DEBUG_CRASH_COMMANDS", "HISTORY_SIZE",
-        "ENABLE_DISK_HISTORY",   "ENABLE_EMBEDDED_ELFS",        "ENABLE_IDT_WATCHDOG",
-        "ENABLE_IDT_WATCHDOG_SNAPSHOT", "ENABLE_RSOD_REBOOT",
-        "ENABLE_WELCOME_MESSAGE", "ENABLE_BOOT_SPINNER",
+        "ENABLE_DEBUG_COMMANDS",        "ENABLE_DEBUG_CRASH_COMMANDS", "HISTORY_SIZE",
+        "ENABLE_DISK_HISTORY",          "ENABLE_EMBEDDED_ELFS",        "ENABLE_IDT_WATCHDOG",
+        "ENABLE_IDT_WATCHDOG_SNAPSHOT", "ENABLE_RSOD_REBOOT",          "ENABLE_WELCOME_MESSAGE",
+        "ENABLE_BOOT_SPINNER",
     }, .children = &.{} },
     .{ .name = "Fun / demos", .keys = &.{ "ENABLE_DOOMFIRE", "ENABLE_MATRIX", "ENABLE_RUST" }, .children = &.{} },
     .{ .name = "Drivers", .keys = &.{ "ENABLE_SERIAL_INPUT", "ENABLE_VGA_TEXT", "ENABLE_ACPI", "ENABLE_PCI", "ENABLE_ATA" }, .children = &.{5} },
@@ -52,7 +52,7 @@ const submenu_defs = [_]struct { name: []const u8, keys: []const []const u8, chi
         "ENABLE_FAT12", "ENABLE_FAT16", "ENABLE_FAT32", "ENABLE_LFN",
     }, .children = &.{} },
     .{ .name = "Security", .keys = &.{ "NOVA_PATH_POLICY_ENABLED", "ENABLE_ASLR", "ENABLE_WX_SEPARATION" }, .children = &.{} },
-    .{ .name = "Build", .keys = &.{ "BUILD_HASH_SEED" }, .children = &.{} },
+    .{ .name = "Build", .keys = &.{"BUILD_HASH_SEED"}, .children = &.{} },
     .{ .name = "System", .keys = &.{ "ENABLE_MEM_STATS", "ENABLE_PROFILER", "ENABLE_DMESG", "ENABLE_PROCESS_ACCOUNTING", "ENABLE_STRIDE_SCHEDULER" }, .children = &.{} },
     .{ .name = "Memory / Sizes", .keys = &.{"HEAP_INITIAL_SIZE"}, .children = &.{} },
 };
@@ -155,6 +155,20 @@ fn clampScroll(cursor_row: usize, view: usize, cur_scroll: usize) usize {
     return cur_scroll;
 }
 
+const DialogGeom = struct { x: i17, y: i17, w: u16, h: u16 };
+
+/// Geometry of the main menu dialog; search pages reuse it so they cover it.
+fn mainDialogGeom(win: vaxis.Window) DialogGeom {
+    const w: u16 = if (win.width > 8) @min(win.width - 4, 88) else win.width;
+    const h: u16 = if (win.height > 3) @min(win.height - 2, 32) else win.height;
+    return .{
+        .x = @intCast((win.width -| w) / 2),
+        .y = 1 + @as(i17, @intCast((win.height -| 1 -| h) / 2)),
+        .w = w,
+        .h = h,
+    };
+}
+
 fn parseEdit(buf: []const u8) ?u32 {
     return std.fmt.parseInt(u32, buf, 10) catch null;
 }
@@ -174,6 +188,46 @@ const col_tag = vaxis.Cell.Color{ .rgb = .{ 0, 0, 168 } }; // Unselected tag blu
 const col_hotkey = vaxis.Cell.Color{ .rgb = .{ 180, 0, 0 } }; // Hotkey red
 const col_input_bg = vaxis.Cell.Color{ .rgb = .{ 255, 255, 255 } }; // Input box white
 const col_input_fg = vaxis.Cell.Color{ .rgb = .{ 0, 0, 0 } }; // Input text black
+
+const Hint = struct { key: []const u8, label: []const u8 };
+
+const search_hints = [_]Hint{
+    .{ .key = "Enter", .label = "Search" },
+    .{ .key = "Esc", .label = "Cancel" },
+};
+
+const results_hints = [_]Hint{
+    .{ .key = "Up/Down", .label = "Move" },
+    .{ .key = "Enter", .label = "Jump" },
+    .{ .key = "1-9", .label = "Jump direct" },
+    .{ .key = "Ctrl-F", .label = "Help" },
+    .{ .key = "Esc", .label = "Back" },
+};
+
+/// Draw a key legend at `row`/`col` and return its width in cells.
+fn printHints(win: vaxis.Window, row: u16, col: u16, bg: vaxis.Cell.Color, key_color: vaxis.Cell.Color, label_color: vaxis.Cell.Color, hints: []const Hint) u16 {
+    var segs: [32]vaxis.Segment = undefined;
+    var n: usize = 0;
+    var width: usize = 0;
+    for (hints, 0..) |h, i| {
+        if (i > 0) {
+            segs[n] = .{ .text = "  ", .style = .{ .bg = bg } };
+            n += 1;
+            width += 2;
+        }
+        segs[n] = .{ .text = h.key, .style = .{ .fg = key_color, .bg = bg, .bold = true } };
+        n += 1;
+        width += h.key.len;
+        segs[n] = .{ .text = " ", .style = .{ .bg = bg } };
+        n += 1;
+        width += 1;
+        segs[n] = .{ .text = h.label, .style = .{ .fg = label_color, .bg = bg } };
+        n += 1;
+        width += h.label.len;
+    }
+    _ = win.print(segs[0..n], .{ .row_offset = row, .col_offset = col, .wrap = .none });
+    return @intCast(width);
+}
 
 const Event = union(enum) {
     key_press: vaxis.Key,
@@ -225,14 +279,23 @@ var save_modal_btn: enum(u1) { ok = 0, cancel = 1 } = .ok;
 var confirm_modal_btn: enum(u2) { yes = 0, no = 1, cancel = 2 } = .yes;
 var edit_modal_btn: enum(u1) { ok = 0, cancel = 1 } = .ok;
 
-var mode: enum { nav, edit, help, save_dialog, confirm, search } = .nav;
+var mode: enum { nav, edit, help, save_dialog, confirm, search, search_results } = .nav;
+/// Help can be opened from the menu or from the search results; remember
+/// where to return and which option to describe.
+var help_target: ?usize = null;
+var help_return: @TypeOf(mode) = .nav;
+/// After jumping from search results, exiting that menu returns to them.
+var results_return: bool = false;
+var results_return_depth: usize = 0;
 var edit_target: usize = 0;
 var edit_buf: [64]u8 = undefined;
 var edit_len: usize = 0;
 var search_buf: [64]u8 = undefined;
 var search_len: usize = 0;
-var search_from: usize = 0;
-var search_last: ?usize = null;
+var search_matches: [schema.len]usize = undefined;
+var search_match_count: usize = 0;
+var search_sel: usize = 0;
+var search_scroll: usize = 0;
 var status: []const u8 = "";
 var status_buf: [256]u8 = undefined;
 var g_io: std.Io = undefined;
@@ -451,10 +514,11 @@ fn render(win: vaxis.Window) void {
     }}, .{ .row_offset = 0, .col_offset = 0, .wrap = .none });
 
     // 3. Main Dialog Box dimensions
-    const dw: u16 = if (win.width > 8) @min(win.width - 4, 88) else win.width;
-    const dh: u16 = if (win.height > 3) @min(win.height - 2, 32) else win.height;
-    const dx: i17 = @intCast((win.width -| dw) / 2);
-    const dy: i17 = 1 + @as(i17, @intCast((win.height -| 1 -| dh) / 2));
+    const geom = mainDialogGeom(win);
+    const dw = geom.w;
+    const dh = geom.h;
+    const dx = geom.x;
+    const dy = geom.y;
 
     // Draw drop shadow for main dialog
     if (win.width >= dw + 4 and win.height >= dh + 2) {
@@ -690,6 +754,7 @@ fn render(win: vaxis.Window) void {
         .save_dialog => renderSaveModal(win),
         .confirm => renderConfirmModal(win),
         .search => renderSearchModal(win, arena),
+        .search_results => renderSearchResultsModal(win, arena),
     }
 }
 
@@ -724,7 +789,7 @@ fn renderHelpModal(win: vaxis.Window, arena: std.mem.Allocator) void {
         .height = modal.height,
     });
 
-    if (optUnderCursor()) |opt_idx| {
+    if (help_target orelse optUnderCursor()) |opt_idx| {
         const f = schema[opt_idx];
         const title_str = std.fmt.allocPrint(arena, " Help: CONFIG_{s} ", .{f.name}) catch " Help ";
         const tx: u16 = if (mw > title_str.len) @intCast((mw - @as(u16, @intCast(title_str.len))) / 2) else 1;
@@ -1114,10 +1179,11 @@ fn renderSaveModal(win: vaxis.Window) void {
 }
 
 fn renderSearchModal(win: vaxis.Window, arena: std.mem.Allocator) void {
-    const mw: u16 = @min(win.width -| 4, 56);
-    const mh: u16 = @min(win.height -| 2, 9);
-    const mx: i17 = @intCast((win.width -| mw) / 2);
-    const my: i17 = @intCast((win.height -| mh) / 2);
+    const geom = mainDialogGeom(win);
+    const mw = geom.w;
+    const mh = geom.h;
+    const mx = geom.x;
+    const my = geom.y;
 
     drawShadow(win, mx, my, mw, mh);
 
@@ -1165,17 +1231,151 @@ fn renderSearchModal(win: vaxis.Window, arena: std.mem.Allocator) void {
         .style = .{ .fg = col_input_fg, .bg = col_input_bg, .bold = true },
     }}, .{ .row_offset = 0, .col_offset = 0, .wrap = .none });
 
-    if (status.len > 0) {
+    if (status.len > 0 and modal.height >= 6) {
         _ = modal.print(&[_]vaxis.Segment{.{
             .text = status,
             .style = .{ .fg = col_hotkey, .bg = col_dialog_bg, .bold = true },
-        }}, .{ .row_offset = 5, .col_offset = 2, .wrap = .word });
+        }}, .{ .row_offset = modal.height - 5, .col_offset = 2, .wrap = .word });
     }
 
-    _ = modal.print(&[_]vaxis.Segment{.{
-        .text = "Enter = next match, Esc = cancel.",
-        .style = .{ .fg = col_tag, .bg = col_dialog_bg },
-    }}, .{ .row_offset = 7, .col_offset = 2, .wrap = .none });
+    if (modal.height >= 4) {
+        _ = modal.print(&[_]vaxis.Segment{.{
+            .text = "^prefix  suffix$  terms AND  CONFIG_ optional",
+            .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg },
+        }}, .{ .row_offset = modal.height - 3, .col_offset = 2, .wrap = .none });
+    }
+
+    if (modal.height >= 2) {
+        _ = printHints(modal, modal.height - 1, 2, col_dialog_bg, col_hotkey, col_dialog_fg, &search_hints);
+    }
+}
+
+fn optionValueText(arena: std.mem.Allocator, idx: usize) []const u8 {
+    return switch (values[idx]) {
+        .bool => |b| if (b) "y" else "n",
+        .int => |v| std.fmt.allocPrint(arena, "{d}", .{v}) catch "?",
+        .str => |s| std.fmt.allocPrint(arena, "\"{s}\"", .{s}) catch "?",
+    };
+}
+
+/// One line of a classic mconf symbol block: Symbol, Type, Prompt, Location
+/// with a numbered jump marker, and Depends on.
+fn renderResultLine(screen: vaxis.Window, arena: std.mem.Allocator, idx: usize, line: usize, jump_num: usize, row: u16, is_sel: bool) void {
+    const f = schema[idx];
+    const hl = is_sel and line == 0;
+    const bg = if (hl) col_sel_bg else col_dialog_bg;
+    const fg = if (hl) col_sel_fg else col_dialog_fg;
+
+    if (hl) {
+        var c: u16 = 0;
+        while (c < screen.width) : (c += 1) {
+            screen.writeCell(c, row, .{
+                .char = .{ .grapheme = " ", .width = 1 },
+                .style = .{ .bg = col_sel_bg },
+            });
+        }
+    }
+
+    var names: [8][]const u8 = undefined;
+    const depth = @max(optionLocationComponents(idx, &names), 1);
+    const spaces = "                                                                ";
+
+    var text: []const u8 = "";
+    var style: vaxis.Cell.Style = .{ .fg = fg, .bg = bg };
+    if (line == 0) {
+        text = std.fmt.allocPrint(arena, "Symbol: {s} [={s}]", .{ f.name, optionValueText(arena, idx) }) catch "";
+        style = .{ .fg = fg, .bg = bg, .bold = true };
+    } else if (line == 1) {
+        text = std.fmt.allocPrint(arena, "Type  : {s}", .{optionTypeName(f)}) catch "";
+    } else if (line == 2) {
+        text = std.fmt.allocPrint(arena, "Prompt: {s}", .{f.help}) catch "";
+    } else if (line == 3) {
+        text = "  Location:";
+    } else if (line < 4 + depth) {
+        const k = line - 4;
+        const indent = @min(2 * (k + 2), spaces.len);
+        if (k + 1 == depth) {
+            const pad = if (indent > 3) indent - 3 else 0;
+            text = std.fmt.allocPrint(arena, "({d}){s}-> {s}", .{ jump_num, spaces[0..pad], names[k] }) catch "";
+            style = .{ .fg = if (is_sel) col_sel_fg else col_tag, .bg = bg, .bold = true };
+        } else {
+            text = std.fmt.allocPrint(arena, "{s}-> {s}", .{ spaces[0..indent], names[k] }) catch "";
+        }
+    } else if (f.depends_on) |dep| {
+        text = std.fmt.allocPrint(arena, "  Depends on: {s}", .{dep}) catch "";
+        style = .{ .fg = col_tag, .bg = bg };
+    }
+
+    _ = screen.print(&[_]vaxis.Segment{.{ .text = text, .style = style }}, .{ .row_offset = row, .col_offset = 2, .wrap = .none });
+}
+
+fn renderSearchResultsModal(win: vaxis.Window, arena: std.mem.Allocator) void {
+    const geom = mainDialogGeom(win);
+    const mw = geom.w;
+    const mh = geom.h;
+    const mx = geom.x;
+    const my = geom.y;
+
+    drawShadow(win, mx, my, mw, mh);
+
+    const modal = win.child(.{
+        .x_off = mx,
+        .y_off = my,
+        .width = mw,
+        .height = mh,
+        .border = .{
+            .where = .all,
+            .glyphs = .single_square,
+            .style = .{ .fg = col_dialog_border, .bg = col_dialog_bg },
+        },
+    });
+    modal.fill(.{
+        .char = .{ .grapheme = " ", .width = 1 },
+        .style = .{ .bg = col_dialog_bg },
+    });
+
+    const title_str = std.fmt.allocPrint(arena, " Search Results ({d}): {s} ", .{ search_match_count, search_buf[0..search_len] }) catch " Search Results ";
+    const tx: u16 = if (mw > title_str.len) @intCast((mw - @as(u16, @intCast(title_str.len))) / 2) else 1;
+    _ = win.print(&[_]vaxis.Segment{.{
+        .text = title_str,
+        .style = .{ .fg = col_title, .bg = col_dialog_bg, .bold = true },
+    }}, .{ .row_offset = @intCast(my), .col_offset = @intCast(mx + @as(i17, @intCast(tx))), .wrap = .none });
+
+    // Classic mconf-style blocks, one per symbol, scrolled by lines.
+    const list_h: usize = if (modal.height > 1) @as(usize, modal.height) - 1 else 0;
+
+    if (search_match_count == 0) {
+        _ = modal.print(&[_]vaxis.Segment{.{
+            .text = "No matches",
+            .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg, .bold = true },
+        }}, .{ .row_offset = 1, .col_offset = 2, .wrap = .none });
+    } else if (list_h > 0) {
+        const sel_start = resultBlockStart(search_sel);
+        const sel_h = resultBlockHeight(search_matches[search_sel]);
+        if (sel_start < search_scroll) search_scroll = sel_start;
+        if (sel_start + sel_h > search_scroll + list_h) search_scroll = sel_start + sel_h - list_h;
+        const total = resultTotalLines();
+        if (search_scroll + list_h > total) search_scroll = total -| list_h;
+
+        var line: usize = 0;
+        var row: u16 = 0;
+        outer: for (search_matches[0..search_match_count], 0..) |idx, mi| {
+            const h = resultBlockHeight(idx);
+            var l: usize = 0;
+            while (l < h) : (l += 1) {
+                const abs = line + l;
+                if (abs < search_scroll) continue;
+                if (row >= list_h) break :outer;
+                renderResultLine(modal, arena, idx, l, mi % 9 + 1, @intCast(row), mi == search_sel);
+                row += 1;
+            }
+            line += h;
+        }
+    }
+
+    if (modal.height >= 2) {
+        _ = printHints(modal, modal.height - 1, 2, col_dialog_bg, col_hotkey, col_dialog_fg, &results_hints);
+    }
 }
 
 fn saveDialogKey(key: vaxis.Key) void {
@@ -1210,9 +1410,7 @@ fn findDependencyConflict(vals: []const kconfig.Option, buf: []u8) ?[]const u8 {
         if (vals[i] != .bool or !vals[i].bool) continue;
         const provider = findProvider(f.name) orelse continue;
         if (!isBoolEnabled(vals, provider)) {
-            return std.fmt.bufPrint(buf,
-                "CONFIG_{s}=y needs CONFIG_{s}=y: enable CONFIG_{s} or disable CONFIG_{s}",
-                .{ f.name, provider, provider, f.name }) catch "dependency conflict";
+            return std.fmt.bufPrint(buf, "CONFIG_{s}=y needs CONFIG_{s}=y: enable CONFIG_{s} or disable CONFIG_{s}", .{ f.name, provider, provider, f.name }) catch "dependency conflict";
         }
     }
     return null;
@@ -1267,9 +1465,7 @@ fn setBool(idx: usize, want: bool) bool {
     if (want) {
         if (schema[idx].depends_on) |provider| {
             if (!isBoolEnabled(values[0..], provider)) {
-                status = std.fmt.bufPrint(&status_buf,
-                    "Cannot enable {s}: requires CONFIG_{s}=y first",
-                    .{ schema[idx].name, provider }) catch "requires dependency";
+                status = std.fmt.bufPrint(&status_buf, "Cannot enable {s}: requires CONFIG_{s}=y first", .{ schema[idx].name, provider }) catch "requires dependency";
                 return false;
             }
         }
@@ -1359,6 +1555,14 @@ fn performSelectAction() void {
 }
 
 fn performExitAction() void {
+    // Leaving the menu we jumped into brings the search results back,
+    // like mconf's search loop.
+    if (results_return and menu_depth == results_return_depth) {
+        results_return = false;
+        mode = .search_results;
+        status = "";
+        return;
+    }
     if (menu_depth > 0) {
         menu_depth -= 1;
         current_menu = menu_stack[menu_depth];
@@ -1387,20 +1591,60 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
-fn matchesQuery(f: kconfig.Field, query: []const u8) bool {
-    return containsIgnoreCase(f.name, query) or
-        containsIgnoreCase(f.help, query) or
-        containsIgnoreCase(f.desc, query);
+/// Match one search term against `haystack`. Supports the mconf-style
+/// anchors `^start` and `end$`; everything else is a case-insensitive
+/// substring.
+fn matchTerm(haystack: []const u8, term: []const u8) bool {
+    var t = term;
+    var anchored_start = false;
+    var anchored_end = false;
+    if (t.len > 0 and t[0] == '^') {
+        anchored_start = true;
+        t = t[1..];
+    }
+    if (t.len > 0 and t[t.len - 1] == '$') {
+        anchored_end = true;
+        t = t[0 .. t.len - 1];
+    }
+    if (t.len == 0) return true;
+    if (anchored_start and anchored_end) return haystack.len == t.len and std.ascii.eqlIgnoreCase(haystack, t);
+    if (anchored_start) return haystack.len >= t.len and std.ascii.eqlIgnoreCase(haystack[0..t.len], t);
+    if (anchored_end) return haystack.len >= t.len and std.ascii.eqlIgnoreCase(haystack[haystack.len - t.len ..], t);
+    return containsIgnoreCase(haystack, t);
 }
 
-fn findMatch(query: []const u8, start: usize) ?usize {
-    if (query.len == 0) return null;
-    var off: usize = 0;
-    while (off < schema.len) : (off += 1) {
-        const i = (start + off) % schema.len;
-        if (matchesQuery(schema[i], query)) return i;
+/// Space-separated terms must all match (Kconfiglib-style AND), each term
+/// against the name, help text or description.
+fn matchesQuery(f: kconfig.Field, query: []const u8) bool {
+    var terms = std.mem.tokenizeScalar(u8, query, ' ');
+    while (terms.next()) |term| {
+        if (!matchTerm(f.name, term) and
+            !matchTerm(f.help, term) and
+            !matchTerm(f.desc, term)) return false;
     }
-    return null;
+    return true;
+}
+
+/// The query without an optional CONFIG_ prefix, like mconf.
+fn effectiveQuery() []const u8 {
+    const q = search_buf[0..search_len];
+    if (q.len >= "CONFIG_".len and std.ascii.eqlIgnoreCase(q[0.."CONFIG_".len], "CONFIG_")) {
+        return q["CONFIG_".len..];
+    }
+    return q;
+}
+
+/// Rebuild the result list for the current query.
+fn refreshSearch() void {
+    search_match_count = 0;
+    const query = effectiveQuery();
+    for (schema, 0..) |f, i| {
+        if (matchesQuery(f, query)) {
+            search_matches[search_match_count] = i;
+            search_match_count += 1;
+        }
+    }
+    if (search_sel >= search_match_count) search_sel = search_match_count -| 1;
 }
 
 fn findRowInSubmenu(si: usize, target: usize, path: *[8]usize, depth: *usize) ?usize {
@@ -1414,6 +1658,101 @@ fn findRowInSubmenu(si: usize, target: usize, path: *[8]usize, depth: *usize) ?u
         if (findRowInSubmenu(c, target, path, depth)) |r| return r;
     }
     depth.* -= 1;
+    return null;
+}
+
+/// Collect the submenu names leading to `target`; returns true when found.
+fn findPathInMenu(si: usize, target: usize, names: *[8][]const u8, depth: *usize) bool {
+    if (depth.* >= names.len) return false;
+    names[depth.*] = submenus[si].name;
+    depth.* += 1;
+    for (submenus[si].opt_indices) |oi| {
+        if (oi == target) return true;
+    }
+    for (submenus[si].children) |c| {
+        if (findPathInMenu(c, target, names, depth)) return true;
+    }
+    depth.* -= 1;
+    return false;
+}
+
+/// Short type label for a schema field.
+fn optionTypeName(f: kconfig.Field) []const u8 {
+    return switch (f.default) {
+        .bool => "bool",
+        .int => "int",
+        .str => "string",
+    };
+}
+
+/// Fill `names` with the menu path leading to `target` and return its depth.
+fn optionLocationComponents(target: usize, names: *[8][]const u8) usize {
+    for (root_items) |item| {
+        switch (item) {
+            .opt => |oi| {
+                if (oi == target) {
+                    names[0] = "Main menu";
+                    return 1;
+                }
+            },
+            .submenu => |si| {
+                var depth: usize = 0;
+                if (findPathInMenu(si, target, names, &depth)) return depth;
+            },
+        }
+    }
+    return 0;
+}
+
+/// Menu location of an option, e.g. "Drivers -> Shell / Display".
+fn optionLocation(arena: std.mem.Allocator, target: usize) []const u8 {
+    var names: [8][]const u8 = undefined;
+    const depth = optionLocationComponents(target, &names);
+    if (depth == 0) return "";
+    var buf: [128]u8 = undefined;
+    var n: usize = 0;
+    for (names[0..depth], 0..) |name, k| {
+        if (k > 0 and n + 4 <= buf.len) {
+            @memcpy(buf[n..][0..4], " -> ");
+            n += 4;
+        }
+        const take = @min(name.len, buf.len - n);
+        @memcpy(buf[n..][0..take], name[0..take]);
+        n += take;
+    }
+    return arena.dupe(u8, buf[0..n]) catch "";
+}
+
+/// Lines a result block occupies on the results page.
+fn resultBlockHeight(idx: usize) usize {
+    var names: [8][]const u8 = undefined;
+    const depth = @max(optionLocationComponents(idx, &names), 1);
+    const dep: usize = if (schema[idx].depends_on != null) 1 else 0;
+    return 4 + depth + dep;
+}
+
+/// First line of result `mi` given the current scroll offset of the list.
+fn resultBlockStart(mi: usize) usize {
+    var start: usize = 0;
+    for (search_matches[0..mi]) |idx| start += resultBlockHeight(idx);
+    return start;
+}
+
+/// Total lines needed by every result block.
+fn resultTotalLines() usize {
+    var total: usize = 0;
+    for (search_matches[0..search_match_count]) |idx| total += resultBlockHeight(idx);
+    return total;
+}
+
+/// Which result block occupies an absolute list line.
+fn resultAtLine(line: usize) ?usize {
+    var start: usize = 0;
+    for (search_matches[0..search_match_count], 0..) |idx, mi| {
+        const h = resultBlockHeight(idx);
+        if (line >= start and line < start + h) return mi;
+        start += h;
+    }
     return null;
 }
 
@@ -1447,6 +1786,28 @@ fn goToOption(target: usize) void {
     }
 }
 
+/// Jump to the highlighted search result and close the search pages.
+/// Exiting the target menu afterwards returns to the result list.
+fn jumpToSelected() void {
+    if (search_match_count == 0) {
+        status = "no match";
+        return;
+    }
+    const idx = search_matches[search_sel];
+    goToOption(idx);
+    results_return = true;
+    results_return_depth = menu_depth;
+    status = std.fmt.bufPrint(&status_buf, "found: CONFIG_{s}", .{schema[idx].name}) catch "found";
+    mode = .nav;
+}
+
+/// Move the result cursor to entry `n`; false when there is no such entry.
+fn selectResult(n: usize) bool {
+    if (n >= search_match_count) return false;
+    search_sel = n;
+    return true;
+}
+
 fn searchKey(key: vaxis.Key) void {
     if (key.matches(vaxis.Key.escape, .{}) or key.matches('c', .{ .ctrl = true })) {
         mode = .nav;
@@ -1454,25 +1815,77 @@ fn searchKey(key: vaxis.Key) void {
         return;
     }
     if (key.matches(vaxis.Key.enter, .{})) {
-        const start = if (search_last) |last| (last + 1) % schema.len else search_from;
-        if (findMatch(search_buf[0..search_len], start)) |idx| {
-            search_last = idx;
-            goToOption(idx);
-            status = std.fmt.bufPrint(&status_buf, "match: CONFIG_{s} (Enter = next)", .{schema[idx].name}) catch "match";
-        } else {
+        refreshSearch();
+        if (search_match_count == 0) {
             status = "no match";
+            return;
         }
+        search_sel = 0;
+        search_scroll = 0;
+        status = "";
+        mode = .search_results;
         return;
     }
     if (key.matches(vaxis.Key.backspace, .{})) {
         if (search_len > 0) search_len -= 1;
-        search_last = null;
         return;
     }
     if (key.codepoint >= 32 and key.codepoint < 127 and !key.mods.ctrl and !key.mods.alt and search_len < search_buf.len) {
         search_buf[search_len] = @intCast(key.codepoint);
         search_len += 1;
-        search_last = null;
+    }
+}
+
+fn resultsKey(key: vaxis.Key) void {
+    if (key.matches(vaxis.Key.escape, .{}) or key.matches('c', .{ .ctrl = true })) {
+        mode = .search;
+        status = "";
+        return;
+    }
+    // Back to the input to refine the query.
+    if (key.matches('/', .{})) {
+        mode = .search;
+        return;
+    }
+    // Show help for the highlighted result without leaving the list.
+    if (key.matches('f', .{ .ctrl = true })) {
+        if (search_match_count > 0) {
+            help_target = search_matches[search_sel];
+            help_return = .search_results;
+            mode = .help;
+        }
+        return;
+    }
+    if (key.matches(vaxis.Key.up, .{}) or key.matches('k', .{})) {
+        if (search_sel > 0) search_sel -= 1;
+        return;
+    }
+    if (key.matches(vaxis.Key.down, .{}) or key.matches('j', .{})) {
+        if (search_sel + 1 < search_match_count) search_sel += 1;
+        return;
+    }
+    if (key.matches(vaxis.Key.page_up, .{})) {
+        search_sel = search_sel -| 10;
+        return;
+    }
+    if (key.matches(vaxis.Key.page_down, .{})) {
+        search_sel = @min(search_sel + 10, search_match_count -| 1);
+        return;
+    }
+    if (key.matches(vaxis.Key.home, .{})) {
+        search_sel = 0;
+        return;
+    }
+    if (key.matches(vaxis.Key.end, .{})) {
+        search_sel = search_match_count -| 1;
+        return;
+    }
+    if (key.matches(vaxis.Key.enter, .{})) {
+        jumpToSelected();
+        return;
+    }
+    if (key.codepoint >= '1' and key.codepoint <= '9' and !key.mods.ctrl and !key.mods.alt) {
+        if (selectResult(@intCast(key.codepoint - '1'))) jumpToSelected();
     }
 }
 
@@ -1481,15 +1894,15 @@ fn navKey(key: vaxis.Key) void {
 
     // Left / Right arrow or Tab changes active action button
     if (key.matches(vaxis.Key.left, .{})) {
-        active_btn = @enumFromInt((@as(u8, @intFromEnum(active_btn)) + 3) % 4);
+        active_btn = @fromBackingInt(@intCast((@as(u8, @backingInt(active_btn)) + 3) % 4));
         return;
     }
     if (key.matches(vaxis.Key.right, .{})) {
-        active_btn = @enumFromInt((@as(u8, @intFromEnum(active_btn)) + 1) % 4);
+        active_btn = @fromBackingInt(@intCast((@as(u8, @backingInt(active_btn)) + 1) % 4));
         return;
     }
     if (key.matches(vaxis.Key.tab, .{})) {
-        active_btn = @enumFromInt((@as(u8, @intFromEnum(active_btn)) + 1) % 4);
+        active_btn = @fromBackingInt(@intCast((@as(u8, @backingInt(active_btn)) + 1) % 4));
         return;
     }
 
@@ -1562,11 +1975,11 @@ fn navKey(key: vaxis.Key) void {
         return;
     }
 
-    // Search across every option; Enter cycles through matches.
+    // Search across every option; Enter opens the results page.
     if (key.matches('/', .{})) {
         search_len = 0;
-        search_last = null;
-        search_from = optUnderCursor() orelse 0;
+        search_sel = 0;
+        search_scroll = 0;
         status = "";
         mode = .search;
         return;
@@ -1633,6 +2046,12 @@ fn editKey(key: vaxis.Key) void {
     }
 }
 
+fn closeHelp() void {
+    mode = help_return;
+    help_return = .nav;
+    help_target = null;
+}
+
 fn helpKey(key: vaxis.Key) void {
     if (key.matches(vaxis.Key.enter, .{}) or
         key.matches(vaxis.Key.space, .{}) or
@@ -1642,18 +2061,18 @@ fn helpKey(key: vaxis.Key) void {
         key.matches('?', .{}) or
         key.matches('c', .{ .ctrl = true }))
     {
-        mode = .nav;
+        closeHelp();
     }
 }
 
 fn confirmKey(key: vaxis.Key) void {
     if (isDirty()) {
         if (key.matches(vaxis.Key.left, .{})) {
-            confirm_modal_btn = @enumFromInt((@as(u8, @intFromEnum(confirm_modal_btn)) + 2) % 3);
+            confirm_modal_btn = @fromBackingInt(@intCast((@as(u8, @backingInt(confirm_modal_btn)) + 2) % 3));
             return;
         }
         if (key.matches(vaxis.Key.right, .{}) or key.matches(vaxis.Key.tab, .{})) {
-            confirm_modal_btn = @enumFromInt((@as(u8, @intFromEnum(confirm_modal_btn)) + 1) % 3);
+            confirm_modal_btn = @fromBackingInt(@intCast((@as(u8, @backingInt(confirm_modal_btn)) + 1) % 3));
             return;
         }
         if (key.matches(vaxis.Key.enter, .{}) or key.matches(vaxis.Key.space, .{})) {
@@ -1714,6 +2133,7 @@ fn handleKey(key: vaxis.Key) void {
         .save_dialog => saveDialogKey(key),
         .confirm => confirmKey(key),
         .search => searchKey(key),
+        .search_results => resultsKey(key),
     }
 }
 
@@ -1838,7 +2258,7 @@ fn handleNavMouse(mouse: vaxis.Mouse, win: vaxis.Window) void {
 
 fn handleHelpMouse(mouse: vaxis.Mouse, _: vaxis.Window) void {
     if (mouse.button == .left and mouse.type == .press) {
-        mode = .nav;
+        closeHelp();
     }
 }
 
@@ -2004,6 +2424,43 @@ fn handleConfirmMouse(mouse: vaxis.Mouse, win: vaxis.Window) void {
     }
 }
 
+fn handleSearchResultsMouse(mouse: vaxis.Mouse, win: vaxis.Window) void {
+    if (mouse.button == .wheel_up) {
+        if (search_sel > 0) search_sel -= 1;
+        return;
+    }
+    if (mouse.button == .wheel_down) {
+        if (search_sel + 1 < search_match_count) search_sel += 1;
+        return;
+    }
+
+    if (win.height < 6 or win.width < 20) return;
+
+    const geom = mainDialogGeom(win);
+    const mw: i16 = @intCast(geom.w);
+    const mh: i16 = @intCast(geom.h);
+    const mx: i16 = @intCast(geom.x);
+    const my: i16 = @intCast(geom.y);
+
+    const list_h: usize = if (mh > 3) @as(usize, @intCast(mh)) - 3 else 0;
+    const list_y_start: i16 = my + 1;
+    const list_x_start: i16 = mx + 2;
+    const list_x_end: i16 = mx + mw - 3;
+
+    if (mouse.button != .left or mouse.type != .press) return;
+    if (mouse.col < list_x_start or mouse.col > list_x_end or
+        mouse.row < list_y_start or mouse.row >= list_y_start + @as(i16, @intCast(list_h))) return;
+
+    const r: usize = @intCast(mouse.row - list_y_start);
+    const picked = resultAtLine(search_scroll + r) orelse return;
+    if (picked >= search_match_count) return;
+    if (picked == search_sel) {
+        jumpToSelected();
+    } else {
+        search_sel = picked;
+    }
+}
+
 fn handleMouse(mouse: vaxis.Mouse, win: vaxis.Window) void {
     switch (mode) {
         .nav => handleNavMouse(mouse, win),
@@ -2012,6 +2469,7 @@ fn handleMouse(mouse: vaxis.Mouse, win: vaxis.Window) void {
         .save_dialog => handleSaveMouse(mouse, win),
         .confirm => handleConfirmMouse(mouse, win),
         .search => {},
+        .search_results => handleSearchResultsMouse(mouse, win),
     }
 }
 
@@ -2309,11 +2767,107 @@ test "cascadeDisable walks the dependency chain transitively" {
 test "search matches names, help and descriptions case-insensitively" {
     try std.testing.expect(containsIgnoreCase("ENABLE_IDT_WATCHDOG", "idt_watch"));
     try std.testing.expect(!containsIgnoreCase("ENABLE_IDT_WATCHDOG", "uart"));
-    const first = findMatch("watchdog", 0).?;
-    try std.testing.expect(std.mem.eql(u8, schema[first].name, "ENABLE_IDT_WATCHDOG"));
-    const next = findMatch("watchdog", first + 1).?;
-    try std.testing.expect(next != first);
-    try std.testing.expectEqual(@as(?usize, null), findMatch("no such option xyz", 0));
+
+    const query = "watchdog";
+    @memcpy(search_buf[0..query.len], query);
+    search_len = query.len;
+    search_sel = 0;
+    refreshSearch();
+    try std.testing.expect(search_match_count > 0);
+    var found = false;
+    for (search_matches[0..search_match_count]) |i| {
+        if (std.mem.eql(u8, schema[i].name, "ENABLE_IDT_WATCHDOG")) found = true;
+    }
+    try std.testing.expect(found);
+
+    const miss = "no such option xyz";
+    @memcpy(search_buf[0..miss.len], miss);
+    search_len = miss.len;
+    refreshSearch();
+    try std.testing.expectEqual(@as(usize, 0), search_match_count);
+    search_len = 0;
+}
+
+test "selectResult bounds the result cursor" {
+    search_len = 0;
+    refreshSearch();
+    search_sel = 0;
+    try std.testing.expect(selectResult(0));
+    try std.testing.expect(selectResult(search_match_count - 1));
+    try std.testing.expect(!selectResult(search_match_count));
+    try std.testing.expectEqual(search_match_count - 1, search_sel);
+
+    search_sel = 999;
+    refreshSearch();
+    try std.testing.expectEqual(search_match_count - 1, search_sel);
+}
+
+test "anchored terms and AND-combined terms narrow the search" {
+    try std.testing.expect(matchTerm("ENABLE_FAT32", "^enable_fat"));
+    try std.testing.expect(matchTerm("ENABLE_FAT32", "fat32$"));
+    try std.testing.expect(!matchTerm("ENABLE_FAT32", "^fat32$"));
+    try std.testing.expect(matchTerm("ENABLE_FAT32", "fat"));
+
+    const f = kconfig.Field{ .name = "ENABLE_SMP", .help = "Symmetric multiprocessing", .default = .{ .bool = false } };
+    try std.testing.expect(matchesQuery(f, "enable smp"));
+    try std.testing.expect(matchesQuery(f, "^enable smp$"));
+    try std.testing.expect(!matchesQuery(f, "enable uart"));
+    try std.testing.expect(matchesQuery(f, ""));
+}
+
+test "effectiveQuery drops an optional CONFIG_ prefix" {
+    const q = "CONFIG_ENABLE_SMP";
+    @memcpy(search_buf[0..q.len], q);
+    search_len = q.len;
+    try std.testing.expectEqualStrings("ENABLE_SMP", effectiveQuery());
+
+    const lower = "config_enable_smp";
+    @memcpy(search_buf[0..lower.len], lower);
+    search_len = lower.len;
+    try std.testing.expectEqualStrings("enable_smp", effectiveQuery());
+    search_len = 0;
+}
+
+test "leaving a jumped-to menu returns to the search results" {
+    values = defaultValues();
+    saved_values = values;
+    goToOption(schemaIndex("ENABLE_CLOCK_IN_PROMPT"));
+    results_return = true;
+    results_return_depth = menu_depth;
+    mode = .nav;
+
+    performExitAction();
+    try std.testing.expect(mode == .search_results);
+    try std.testing.expect(!results_return);
+
+    mode = .nav;
+    current_menu = null;
+    menu_depth = 0;
+    cursor = 0;
+    scroll = 0;
+}
+
+test "result blocks map lines back to matches" {
+    search_len = 0;
+    refreshSearch();
+    search_sel = 0;
+    search_scroll = 0;
+    const first_h = resultBlockHeight(search_matches[0]);
+    try std.testing.expectEqual(@as(usize, 0), resultBlockStart(0));
+    try std.testing.expectEqual(first_h, resultBlockStart(1));
+    try std.testing.expectEqual(@as(?usize, 0), resultAtLine(0));
+    try std.testing.expectEqual(@as(?usize, 0), resultAtLine(first_h - 1));
+    try std.testing.expectEqual(@as(?usize, 1), resultAtLine(first_h));
+    try std.testing.expectEqual(@as(?usize, null), resultAtLine(resultTotalLines()));
+}
+
+test "optionLocation reports the full menu path" {
+    const path = optionLocation(std.testing.allocator, schemaIndex("ENABLE_CLOCK_IN_PROMPT"));
+    defer std.testing.allocator.free(path);
+    try std.testing.expectEqualStrings("Drivers -> Shell / Display", path);
+    const root_path = optionLocation(std.testing.allocator, schemaIndex("ENABLE_SMP"));
+    defer std.testing.allocator.free(root_path);
+    try std.testing.expectEqualStrings("Main menu", root_path);
 }
 
 test "goToOption opens the nested menus leading to an option" {
