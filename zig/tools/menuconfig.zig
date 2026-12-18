@@ -3,6 +3,7 @@ const vaxis = @import("vaxis");
 const config_schema = @import("config_schema");
 const kconfig = config_schema.k;
 const cfg_write = @import("cfg_write.zig");
+const mini_regex = @import("mini_regex.zig");
 
 const schema = &config_schema.schema;
 
@@ -23,6 +24,35 @@ fn findProvider(name: []const u8) ?[]const u8 {
         if (std.mem.eql(u8, f.name, name)) return f.depends_on;
     }
     return null;
+}
+
+fn hasDependents(name: []const u8) bool {
+    for (schema) |f| {
+        const dep = f.depends_on orelse continue;
+        if (std.mem.eql(u8, dep, name)) return true;
+    }
+    return false;
+}
+
+/// Comma-separated options that require `name`, or null when there are none.
+fn dependentsList(arena: std.mem.Allocator, name: []const u8) ?[]const u8 {
+    var buf: [160]u8 = undefined;
+    var n: usize = 0;
+    for (schema) |f| {
+        const dep = f.depends_on orelse continue;
+        if (!std.mem.eql(u8, dep, name)) continue;
+        if (n > 0) {
+            if (n + 2 > buf.len) break;
+            @memcpy(buf[n..][0..2], ", ");
+            n += 2;
+        }
+        const take = @min(f.name.len, buf.len - n);
+        @memcpy(buf[n..][0..take], f.name[0..take]);
+        n += take;
+        if (n == buf.len) break;
+    }
+    if (n == 0) return null;
+    return arena.dupe(u8, buf[0..n]) catch null;
 }
 
 fn isBoolEnabled(vals: []const kconfig.Option, name: []const u8) bool {
@@ -1240,7 +1270,7 @@ fn renderSearchModal(win: vaxis.Window, arena: std.mem.Allocator) void {
 
     if (modal.height >= 4) {
         _ = modal.print(&[_]vaxis.Segment{.{
-            .text = "^prefix  suffix$  terms AND  CONFIG_ optional",
+            .text = "regex: ^ $ . * + ? [ ]   terms AND   CONFIG_ optional",
             .style = .{ .fg = col_dialog_fg, .bg = col_dialog_bg },
         }}, .{ .row_offset = modal.height - 3, .col_offset = 2, .wrap = .none });
     }
@@ -1258,8 +1288,85 @@ fn optionValueText(arena: std.mem.Allocator, idx: usize) []const u8 {
     };
 }
 
+const MatchRange = struct { start: usize, end: usize };
+
+/// Terms without regex metacharacters can be highlighted literally.
+fn isLiteralTerm(term: []const u8) bool {
+    var t = term;
+    if (t.len > 0 and t[0] == '^') t = t[1..];
+    if (t.len > 0 and t[t.len - 1] == '$') t = t[0 .. t.len - 1];
+    if (t.len == 0) return false;
+    for (t) |c| {
+        switch (c) {
+            '.', '*', '+', '?', '[', ']', '\\' => return false,
+            else => {},
+        }
+    }
+    return true;
+}
+
+/// First occurrence per literal term, sorted and merged.
+fn collectMatchRanges(ranges: []MatchRange, query: []const u8, text: []const u8) usize {
+    var count: usize = 0;
+    var terms = std.mem.tokenizeScalar(u8, query, ' ');
+    while (terms.next()) |term| {
+        if (!isLiteralTerm(term)) continue;
+        var t = term;
+        if (t[0] == '^') t = t[1..];
+        if (t.len > 0 and t[t.len - 1] == '$') t = t[0 .. t.len - 1];
+        var i: usize = 0;
+        while (i + t.len <= text.len) : (i += 1) {
+            if (std.ascii.eqlIgnoreCase(text[i .. i + t.len], t)) {
+                if (count < ranges.len) {
+                    ranges[count] = .{ .start = i, .end = i + t.len };
+                    count += 1;
+                }
+                break;
+            }
+        }
+    }
+
+    var i: usize = 1;
+    while (i < count) : (i += 1) {
+        var j = i;
+        while (j > 0 and ranges[j - 1].start > ranges[j].start) : (j -= 1) {
+            const tmp = ranges[j - 1];
+            ranges[j - 1] = ranges[j];
+            ranges[j] = tmp;
+        }
+    }
+
+    var out: usize = 0;
+    for (ranges[0..count]) |rg| {
+        if (out > 0 and rg.start <= ranges[out - 1].end) {
+            ranges[out - 1].end = @max(ranges[out - 1].end, rg.end);
+        } else {
+            ranges[out] = rg;
+            out += 1;
+        }
+    }
+    return out;
+}
+
+fn appendHighlighted(segs: []vaxis.Segment, n: *usize, text: []const u8, ranges: []const MatchRange, base: vaxis.Cell.Style, hl: vaxis.Cell.Style) void {
+    var cur: usize = 0;
+    for (ranges) |rg| {
+        if (rg.start > cur) {
+            segs[n.*] = .{ .text = text[cur..rg.start], .style = base };
+            n.* += 1;
+        }
+        segs[n.*] = .{ .text = text[rg.start..rg.end], .style = hl };
+        n.* += 1;
+        cur = rg.end;
+    }
+    if (cur < text.len) {
+        segs[n.*] = .{ .text = text[cur..], .style = base };
+        n.* += 1;
+    }
+}
+
 /// One line of a classic mconf symbol block: Symbol, Type, Prompt, Location
-/// with a numbered jump marker, and Depends on.
+/// with a numbered jump marker, Depends on and Required by.
 fn renderResultLine(screen: vaxis.Window, arena: std.mem.Allocator, idx: usize, line: usize, jump_num: usize, row: u16, is_sel: bool) void {
     const f = schema[idx];
     const hl = is_sel and line == 0;
@@ -1280,12 +1387,25 @@ fn renderResultLine(screen: vaxis.Window, arena: std.mem.Allocator, idx: usize, 
     const depth = @max(optionLocationComponents(idx, &names), 1);
     const spaces = "                                                                ";
 
+    if (line == 0) {
+        var ranges_buf: [16]MatchRange = undefined;
+        const nr = collectMatchRanges(&ranges_buf, effectiveQuery(), f.name);
+        var segs: [40]vaxis.Segment = undefined;
+        var n: usize = 0;
+        const base: vaxis.Cell.Style = .{ .fg = fg, .bg = bg, .bold = true };
+        const hl_style: vaxis.Cell.Style = .{ .fg = if (is_sel) col_sel_tag else col_hotkey, .bg = bg, .bold = true };
+        segs[n] = .{ .text = "Symbol: ", .style = base };
+        n += 1;
+        appendHighlighted(&segs, &n, f.name, ranges_buf[0..nr], base, hl_style);
+        segs[n] = .{ .text = std.fmt.allocPrint(arena, " [={s}]", .{optionValueText(arena, idx)}) catch "", .style = base };
+        n += 1;
+        _ = screen.print(segs[0..n], .{ .row_offset = row, .col_offset = 2, .wrap = .none });
+        return;
+    }
+
     var text: []const u8 = "";
     var style: vaxis.Cell.Style = .{ .fg = fg, .bg = bg };
-    if (line == 0) {
-        text = std.fmt.allocPrint(arena, "Symbol: {s} [={s}]", .{ f.name, optionValueText(arena, idx) }) catch "";
-        style = .{ .fg = fg, .bg = bg, .bold = true };
-    } else if (line == 1) {
+    if (line == 1) {
         text = std.fmt.allocPrint(arena, "Type  : {s}", .{optionTypeName(f)}) catch "";
     } else if (line == 2) {
         text = std.fmt.allocPrint(arena, "Prompt: {s}", .{f.help}) catch "";
@@ -1301,9 +1421,18 @@ fn renderResultLine(screen: vaxis.Window, arena: std.mem.Allocator, idx: usize, 
         } else {
             text = std.fmt.allocPrint(arena, "{s}-> {s}", .{ spaces[0..indent], names[k] }) catch "";
         }
-    } else if (f.depends_on) |dep| {
-        text = std.fmt.allocPrint(arena, "  Depends on: {s}", .{dep}) catch "";
-        style = .{ .fg = col_tag, .bg = bg };
+    } else {
+        const dep_base = 4 + depth;
+        const has_dep = f.depends_on != null;
+        if (has_dep and line == dep_base) {
+            text = std.fmt.allocPrint(arena, "  Depends on: {s}", .{f.depends_on.?}) catch "";
+            style = .{ .fg = col_tag, .bg = bg };
+        } else if (line == dep_base + @intFromBool(has_dep)) {
+            if (dependentsList(arena, f.name)) |list| {
+                text = std.fmt.allocPrint(arena, "  Required by: {s}", .{list}) catch "";
+                style = .{ .fg = col_tag, .bg = bg };
+            }
+        }
     }
 
     _ = screen.print(&[_]vaxis.Segment{.{ .text = text, .style = style }}, .{ .row_offset = row, .col_offset = 2, .wrap = .none });
@@ -1591,26 +1720,9 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
-/// Match one search term against `haystack`. Supports the mconf-style
-/// anchors `^start` and `end$`; everything else is a case-insensitive
-/// substring.
+/// Match one search term against `haystack` as a case-insensitive regex.
 fn matchTerm(haystack: []const u8, term: []const u8) bool {
-    var t = term;
-    var anchored_start = false;
-    var anchored_end = false;
-    if (t.len > 0 and t[0] == '^') {
-        anchored_start = true;
-        t = t[1..];
-    }
-    if (t.len > 0 and t[t.len - 1] == '$') {
-        anchored_end = true;
-        t = t[0 .. t.len - 1];
-    }
-    if (t.len == 0) return true;
-    if (anchored_start and anchored_end) return haystack.len == t.len and std.ascii.eqlIgnoreCase(haystack, t);
-    if (anchored_start) return haystack.len >= t.len and std.ascii.eqlIgnoreCase(haystack[0..t.len], t);
-    if (anchored_end) return haystack.len >= t.len and std.ascii.eqlIgnoreCase(haystack[haystack.len - t.len ..], t);
-    return containsIgnoreCase(haystack, t);
+    return mini_regex.matches(term, haystack);
 }
 
 /// Space-separated terms must all match (Kconfiglib-style AND), each term
@@ -1727,7 +1839,7 @@ fn optionLocation(arena: std.mem.Allocator, target: usize) []const u8 {
 fn resultBlockHeight(idx: usize) usize {
     var names: [8][]const u8 = undefined;
     const depth = @max(optionLocationComponents(idx, &names), 1);
-    const dep: usize = if (schema[idx].depends_on != null) 1 else 0;
+    const dep: usize = @intFromBool(schema[idx].depends_on != null) + @intFromBool(hasDependents(schema[idx].name));
     return 4 + depth + dep;
 }
 
@@ -2859,6 +2971,23 @@ test "result blocks map lines back to matches" {
     try std.testing.expectEqual(@as(?usize, 0), resultAtLine(first_h - 1));
     try std.testing.expectEqual(@as(?usize, 1), resultAtLine(first_h));
     try std.testing.expectEqual(@as(?usize, null), resultAtLine(resultTotalLines()));
+}
+
+test "literal match ranges are collected, sorted and merged" {
+    var ranges: [8]MatchRange = undefined;
+    const n = collectMatchRanges(&ranges, "FAT fat32", "ENABLE_FAT32");
+    try std.testing.expectEqual(@as(usize, 1), n);
+    try std.testing.expectEqual(@as(usize, 7), ranges[0].start);
+    try std.testing.expectEqual(@as(usize, 12), ranges[0].end);
+
+    try std.testing.expectEqual(@as(usize, 0), collectMatchRanges(&ranges, "F.T", "FAT"));
+}
+
+test "dependentsList names options that require a symbol" {
+    const list = dependentsList(std.testing.allocator, "ENABLE_IDT_WATCHDOG") orelse return error.ExpectedDependents;
+    defer std.testing.allocator.free(list);
+    try std.testing.expect(std.mem.indexOf(u8, list, "ENABLE_IDT_WATCHDOG_SNAPSHOT") != null);
+    try std.testing.expectEqual(@as(?[]const u8, null), dependentsList(std.testing.allocator, "ENABLE_NO_SUCH_OPTION"));
 }
 
 test "optionLocation reports the full menu path" {
